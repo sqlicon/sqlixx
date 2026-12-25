@@ -171,7 +171,7 @@ std::size_t SblobReader::ReadSeek(std::int64_t relative_offset, std::span<std::u
 
 std::vector<std::uint8_t> SblobReader::ReadAll() {
     std::vector<std::uint8_t> data;
-    std::vector<std::uint8_t> chunk(1024 * 1024);
+    std::vector<std::uint8_t> chunk(64 * 1024);
     for (;;) {
         const std::size_t n = Read(chunk);
         if (n == 0) break;

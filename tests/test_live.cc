@@ -376,30 +376,27 @@ TEST_F(Live, UploadsAndReadsSmartLobs) {
     } catch (const Error& error) {
         GTEST_SKIP() << "no sbspace for smart LOBs: " << error.what();
     }
-    Bytes payload(50000);
+    Bytes payload(100000);
     for (std::size_t i = 0; i < payload.size(); ++i) payload[i] = static_cast<std::uint8_t>(i * 7);
-    lob->Write(std::span<const std::uint8_t>(payload).first(20000));
-    std::size_t offset = 20000;
+    lob->Write(std::span<const std::uint8_t>(payload).first(40000));
+    std::size_t offset = 40000;
     const std::uint64_t streamed = lob->WriteStream([&](std::span<std::uint8_t> buffer) {
         const std::size_t n = std::min(buffer.size(), payload.size() - offset);
         std::copy_n(payload.begin() + static_cast<std::ptrdiff_t>(offset), n, buffer.begin());
         offset += n;
         return n;
     });
-    EXPECT_EQ(streamed, 30000u);
+    EXPECT_EQ(streamed, 60000u);
     lob->Close();
     EXPECT_FALSE(lob->is_open());
 
     SblobReader reader(*db_, *lob);
-    EXPECT_EQ(reader.ReadAll(), payload);  // one read: the buffer exceeds the LOB
+    EXPECT_EQ(reader.ReadAll(), payload);  // several 64 KiB reads
     reader.Close();
     lob->Release();
 }
 
-// libsqli 20a9b27 stalls when a read leaves data behind: the server's SQ_LODATA header
-// carries the remaining LOB size, not the size of the transfer, and sqli_receive_lob_read
-// waits for the difference. Enable once libsqli limits the transfer to the requested length.
-TEST_F(Live, DISABLED_ReadsSmartLobsInChunks) {
+TEST_F(Live, ReadsSmartLobsInChunks) {
     Sblob lob = Sblob::Create(*db_, SblobType::kBlob);
     const Bytes payload(8192, 0x5a);
     lob.Write(payload);

@@ -95,9 +95,6 @@ thread safe.
   `en_US.UTF-8`.
 - CHAR values come back with trailing blanks trimmed. Use `Session::SetTrimTrailingSpaces(false)`
   to keep them.
-- libsqli 20a9b27: a Smart-LOB read that leaves data behind stalls until the I/O timeout. Read with
-  a buffer at least as large as the remaining data; `SblobReader::ReadAll` reads 1 MiB per call.
-  The disabled test `Live.DISABLED_ReadsSmartLobsInChunks` reproduces it.
 - Cancellation is not available on Windows: libsqli builds its cancel stub there.
 
 ## Building

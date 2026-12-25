@@ -72,10 +72,6 @@ class Sblob {
 };
 
 // An independent read cursor over a created Smart-LOB. Move-only; closes on destruction.
-//
-// Known libsqli issue (20a9b27): a read that leaves data behind stalls until the I/O timeout,
-// so read with a buffer at least as large as the remaining data. ReadAll() reads 1 MiB per
-// call.
 class SblobReader {
  public:
     SblobReader(Session& session, const Sblob& source);
@@ -89,7 +85,7 @@ class SblobReader {
     std::size_t Read(std::span<std::uint8_t> buffer);
     // Moves by a signed offset relative to the current position, then reads.
     std::size_t ReadSeek(std::int64_t relative_offset, std::span<std::uint8_t> buffer);
-    // Reads everything from the current position (see the known issue above).
+    // Reads everything from the current position.
     std::vector<std::uint8_t> ReadAll();
     void Close();
 

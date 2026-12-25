@@ -12,7 +12,7 @@ if(SQLIXX_LIBSQLI_SOURCE_DIR)
 else()
     FetchContent_Declare(libsqli
         GIT_REPOSITORY https://github.com/sqlicon/libsqli.git
-        GIT_TAG 20a9b27bf64125f81b74e97e89f7f6c13f7b3502)
+        GIT_TAG 9c727ae98f16c49d66005a303703c6931fcf8303)
 endif()
 block()
     set(SQLI_BUILD_TESTS OFF CACHE BOOL "" FORCE)
