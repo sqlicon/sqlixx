@@ -5,131 +5,87 @@
 #include <libsqli/sqli_decimal.h>
 
 #include "internal.h"
+#include "native_values.h"
 
 namespace sqlixx {
 
-namespace {
-
-sqli_decimal_t* Create() {
-    sqli_decimal_t* value = nullptr;
-    detail::Check(sqli_decimal_create(&value), nullptr, "decimal create");
-    return value;
+Result<Decimal> Decimal::Parse(std::string_view text) {
+    Result<detail::NativeDecimal> native = detail::CreateNativeDecimal();
+    if (!native.ok()) return native.error();
+    Status parsed =
+        detail::Check(sqli_decimal_parse(native->get(), text.data(), text.size(), false),
+                      nullptr,
+                      "decimal parse");
+    if (!parsed.ok()) return parsed.error();
+    return detail::FromNative(**native);
 }
 
-sqli_decimal_t* Valid(sqli_decimal_t* value) {
-    if (value == nullptr) throw Error(Status::kInvalidState, "decimal: moved-from value");
-    return value;
+Result<Decimal> Decimal::FromInt(std::int64_t coefficient, std::int32_t scale) {
+    Result<detail::NativeDecimal> native = detail::CreateNativeDecimal();
+    if (!native.ok()) return native.error();
+    Status set = detail::Check(
+        sqli_decimal_set_i64(native->get(), coefficient, scale), nullptr, "decimal from int");
+    if (!set.ok()) return set.error();
+    return detail::FromNative(**native);
 }
 
-}  // namespace
-
-Decimal::Decimal() : value_(Create()) {}
-
-Decimal::Decimal(const Decimal& other) : value_(Create()) {
-    sqli_status status = sqli_decimal_copy(value_, Valid(other.value_));
-    if (status != SQLI_OK) {
-        sqli_decimal_destroy(value_);
-        detail::Throw(status, nullptr, "decimal copy");
+Result<Decimal> Decimal::FromLimbs(std::vector<std::uint32_t> limbs,
+                                   std::int32_t scale,
+                                   bool negative) {
+    for (std::uint32_t limb : limbs) {
+        if (limb >= kLimbBase) {
+            return detail::MakeLocalError(
+                StatusCode::kInvalidArgument, "decimal from limbs", "limb exceeds the base 10^9");
+        }
     }
+    Decimal candidate(std::move(limbs), scale, negative);
+    // Round trip through libsqli to apply its validation and normalization.
+    Result<detail::NativeDecimal> native = detail::ToNative(candidate);
+    if (!native.ok()) return native.error();
+    return detail::FromNative(**native);
 }
 
-Decimal::Decimal(Decimal&& other) noexcept : value_(std::exchange(other.value_, nullptr)) {}
-
-Decimal& Decimal::operator=(const Decimal& other) {
-    if (this != &other) {
-        Decimal copy(other);
-        std::swap(value_, copy.value_);
-    }
-    return *this;
-}
-
-Decimal& Decimal::operator=(Decimal&& other) noexcept {
-    std::swap(value_, other.value_);
-    return *this;
-}
-
-Decimal::~Decimal() {
-    sqli_decimal_destroy(value_);
-}
-
-Decimal Decimal::Parse(std::string_view text) {
-    Decimal value;
-    detail::Check(sqli_decimal_parse(value.value_, text.data(), text.size(), false),
-                  nullptr,
-                  "decimal parse");
-    return value;
-}
-
-Decimal Decimal::FromInt(std::int64_t coefficient, std::int32_t scale) {
-    Decimal value;
-    detail::Check(sqli_decimal_set_i64(value.value_, coefficient, scale), nullptr, "decimal set");
-    return value;
-}
-
-Decimal Decimal::FromParts(const DecimalParts& parts) {
-    Decimal value;
-    sqli_decimal_parts_t raw{};
-    raw.limbs = parts.limbs.data();
-    raw.limb_count = parts.limbs.size();
-    raw.scale = parts.scale;
-    raw.negative = parts.negative;
-    raw.is_null = parts.is_null;
-    detail::Check(sqli_decimal_set_parts(value.value_, &raw), nullptr, "decimal set parts");
-    return value;
-}
-
-bool Decimal::is_null() const {
-    bool null = true;
-    detail::Check(sqli_decimal_is_null(Valid(value_), &null), nullptr, "decimal is_null");
-    return null;
-}
-
-void Decimal::SetNull() {
-    detail::Check(sqli_decimal_set_null(Valid(value_)), nullptr, "decimal set null");
-}
-
-std::string Decimal::ToString() const {
-    std::string text;
-    const sqli_decimal_t* value = Valid(value_);
-    bool present = detail::FormatText(
-        [value](char* buffer, size_t capacity, size_t* required, bool* null) {
-            return sqli_decimal_format(value, buffer, capacity, required, null);
+Result<std::string> Decimal::ToString() const {
+    Result<detail::NativeDecimal> native = detail::ToNative(*this);
+    if (!native.ok()) return native.error();
+    const sqli_decimal_t* value = native->get();
+    return detail::FormatValue(
+        [value](char* buffer, size_t capacity, size_t* required, bool* is_null) {
+            return sqli_decimal_format(value, buffer, capacity, required, is_null);
         },
-        text,
-        nullptr,
         "decimal format");
-    if (!present) throw Error(Status::kNullValue, "decimal format: value is NULL");
-    return text;
 }
 
-std::int64_t Decimal::ToInt() const {
+Result<std::int64_t> Decimal::ToInt() const {
+    Result<detail::NativeDecimal> native = detail::ToNative(*this);
+    if (!native.ok()) return native.error();
     std::int64_t out = 0;
-    detail::Check(sqli_decimal_to_i64(Valid(value_), &out), nullptr, "decimal to int");
+    Status converted =
+        detail::Check(sqli_decimal_to_i64(native->get(), &out), nullptr, "decimal to int");
+    if (!converted.ok()) return converted.error();
     return out;
 }
 
-DecimalParts Decimal::Parts() const {
-    sqli_decimal_parts_t raw{};
-    detail::Check(sqli_decimal_get_parts(Valid(value_), &raw), nullptr, "decimal parts");
-    DecimalParts parts;
-    if (raw.limbs != nullptr) parts.limbs.assign(raw.limbs, raw.limbs + raw.limb_count);
-    parts.scale = raw.scale;
-    parts.negative = raw.negative;
-    parts.is_null = raw.is_null;
-    return parts;
+Result<Decimal> Decimal::Rescaled(std::int32_t scale) const {
+    Result<detail::NativeDecimal> native = detail::ToNative(*this);
+    if (!native.ok()) return native.error();
+    Status rescaled =
+        detail::Check(sqli_decimal_rescale_exact(native->get(), scale), nullptr, "decimal rescale");
+    if (!rescaled.ok()) return rescaled.error();
+    return detail::FromNative(**native);
 }
 
-void Decimal::Rescale(std::int32_t scale) {
-    detail::Check(sqli_decimal_rescale_exact(Valid(value_), scale), nullptr, "decimal rescale");
-}
-
-std::weak_ordering Decimal::Compare(const Decimal& other) const {
-    int result = 0;
-    detail::Check(sqli_decimal_compare(Valid(value_), Valid(other.value_), &result),
-                  nullptr,
-                  "decimal compare");
-    if (result < 0) return std::weak_ordering::less;
-    if (result > 0) return std::weak_ordering::greater;
+Result<std::weak_ordering> Decimal::Compare(const Decimal& other) const {
+    Result<detail::NativeDecimal> left = detail::ToNative(*this);
+    if (!left.ok()) return left.error();
+    Result<detail::NativeDecimal> right = detail::ToNative(other);
+    if (!right.ok()) return right.error();
+    int order = 0;
+    Status compared = detail::Check(
+        sqli_decimal_compare(left->get(), right->get(), &order), nullptr, "decimal compare");
+    if (!compared.ok()) return compared.error();
+    if (order < 0) return std::weak_ordering::less;
+    if (order > 0) return std::weak_ordering::greater;
     return std::weak_ordering::equivalent;
 }
 

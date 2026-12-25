@@ -1,17 +1,15 @@
-// Error reporting for sqlixx.
-//
-// Every failing libsqli call surfaces as a sqlixx::Error exception carrying the library status
-// and, where the server reported one, the Informix diagnostics (SQLCODE, ISAM code, SQLSTATE).
-#pragma once
+// Error values of sqlixx. Failures are returned as Result<T> / Status (see result.h), never
+// thrown.
+#ifndef SQLIXX_ERROR_H_
+#define SQLIXX_ERROR_H_
 
 #include <cstdint>
-#include <stdexcept>
 #include <string>
 
 namespace sqlixx {
 
-// Mirrors sqli_status. The numeric values are identical.
-enum class Status : int {
+// Mirrors sqli_status; the numeric values are identical.
+enum class StatusCode : int {
     kOk = 0,
     kError,
     kEof,
@@ -33,9 +31,9 @@ enum class Status : int {
     kUnsupported,
 };
 
-// Short constant name ("SQLI_IO_ERROR") and human readable description of a status.
-const char* StatusName(Status status) noexcept;
-const char* StatusDescription(Status status) noexcept;
+// Constant name ("SQLI_IO_ERROR") and description of a status code.
+[[nodiscard]] const char* StatusCodeName(StatusCode code) noexcept;
+[[nodiscard]] const char* StatusCodeDescription(StatusCode code) noexcept;
 
 enum class ErrorClass {
     kNone = 0,
@@ -47,12 +45,10 @@ enum class ErrorClass {
     kUnknown,
 };
 
-// Diagnostics of the last failed operation on a connection (copy of sqli_error_info).
-struct ErrorInfo {
-    bool has_error = false;
-    Status status = Status::kOk;
-    int sqlcode = 0;
-    int isamcode = 0;
+// Server diagnostics of a failed operation (copy of sqli_error_info).
+struct Diagnostics {
+    int sqlcode = 0;   // Informix SQLCODE, 0 for local failures
+    int isamcode = 0;  // Informix ISAM code
     std::string sqlstate;
     std::uint16_t opcode = 0;
     std::string opcode_name;
@@ -60,31 +56,36 @@ struct ErrorInfo {
     std::string server_message;
     std::string sql_message;
     std::string isam_message;
-    std::string message;  // Composed message, the most useful single line.
+    std::string message;  // composed message
 };
 
-class Error : public std::runtime_error {
+// A failure: the library status code, a message naming the failed operation, and the server
+// diagnostics when the server reported the error.
+class Error {
  public:
-    Error(Status status, const std::string& what, ErrorInfo info = {});
+    Error(StatusCode code, std::string message, Diagnostics diagnostics = {});
 
-    Status status() const noexcept { return status_; }
-    // Informix SQLCODE, 0 when the failure was local (argument, conversion, transport).
-    int sqlcode() const noexcept { return info_.sqlcode; }
-    int isamcode() const noexcept { return info_.isamcode; }
-    const std::string& sqlstate() const noexcept { return info_.sqlstate; }
-    const ErrorInfo& info() const noexcept { return info_; }
+    [[nodiscard]] StatusCode code() const noexcept { return code_; }
+    [[nodiscard]] const std::string& message() const noexcept { return message_; }
+    [[nodiscard]] const Diagnostics& diagnostics() const noexcept { return diagnostics_; }
+    [[nodiscard]] int sqlcode() const noexcept { return diagnostics_.sqlcode; }
+    [[nodiscard]] int isamcode() const noexcept { return diagnostics_.isamcode; }
 
  private:
-    Status status_;
-    ErrorInfo info_;
+    StatusCode code_;
+    std::string message_;
+    Diagnostics diagnostics_;
 };
 
 // Informix message text for an SQLCODE or ISAM code from the built-in catalog, empty if unknown.
-std::string ErrorMessage(std::int32_t code);
+[[nodiscard]] std::string LookupErrorMessage(std::int32_t code);
 
 enum class LogLevel { kNone = 0, kError, kWarn, kInfo, kDebug };
 
-// Process-wide libsqli log level (stderr).
-void SetLogLevel(LogLevel level) noexcept;
+// Process-wide level of libsqli's own diagnostics on stderr. sqlixx itself does not log;
+// it reports every failure through its return values.
+void SetLibraryLogLevel(LogLevel level) noexcept;
 
 }  // namespace sqlixx
+
+#endif  // SQLIXX_ERROR_H_

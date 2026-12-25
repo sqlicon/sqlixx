@@ -1,202 +1,90 @@
-// Result sets: a borrowed cursor view (ResultRef) and an owned result (Result).
-#pragma once
+// Result<T> and Status: explicit error propagation without exceptions.
+#ifndef SQLIXX_RESULT_H_
+#define SQLIXX_RESULT_H_
 
-#include <concepts>
-#include <cstddef>
-#include <cstdint>
-#include <functional>
-#include <iterator>
-#include <optional>
-#include <span>
-#include <string>
-#include <string_view>
 #include <utility>
-#include <vector>
+#include <variant>
 
-#include "sqlixx/decimal.h"
-#include "sqlixx/descriptor.h"
-#include "sqlixx/temporal.h"
-#include "sqlixx/types.h"
-
-struct sqli_result;
-struct sqli_conn;
+#include "sqlixx/error.h"
 
 namespace sqlixx {
 
-using Bytes = std::vector<std::uint8_t>;
+namespace detail {
+// Terminates the process for a violated precondition, e.g. value() on a failed Result.
+[[noreturn]] void FailPrecondition(const char* message) noexcept;
+}  // namespace detail
 
-// Column value types Get<T>() can produce.
-template <class T>
-concept ColumnValue =
-    std::same_as<T, bool> || std::same_as<T, std::int16_t> || std::same_as<T, std::int32_t> ||
-    std::same_as<T, std::int64_t> || std::same_as<T, double> || std::same_as<T, std::string> ||
-    std::same_as<T, Bytes> || std::same_as<T, Decimal> || std::same_as<T, Date> ||
-    std::same_as<T, DateTime> || std::same_as<T, Interval> || std::same_as<T, Timestamp>;
-
-// A non-owning view of a result positioned on its current row. Valid as long as the owning
-// Result (or the Statement that produced it) and the connection are alive.
+// Either a value of type T or an Error. Accessing the wrong alternative is a programming error
+// and terminates the process.
 //
-// Getters return std::nullopt for SQL NULL and throw Error for failures, such as an
-// unsupported conversion (kTypeMismatch) or a lossy one (kInexact, kOutOfRange).
-class ResultRef {
+//   Result<Connection> db = Connection::Open(params);
+//   if (!db.ok()) return db.error();
+template <class T>
+class [[nodiscard]] Result {
  public:
-    class Iterator;
+    Result(T value) : state_(std::in_place_index<0>, std::move(value)) {}      // NOLINT
+    Result(Error error) : state_(std::in_place_index<1>, std::move(error)) {}  // NOLINT
 
-    ResultRef(sqli_result* result, sqli_conn* conn) noexcept : result_(result), conn_(conn) {}
+    [[nodiscard]] bool ok() const noexcept { return state_.index() == 0; }
+    explicit operator bool() const noexcept { return ok(); }
 
-    // Advances to the next row; false at the end. Throws on failure.
-    bool Next();
-
-    // Range-for over the remaining rows: for (const ResultRef& row : result) { ... }
-    Iterator begin();
-    Iterator end();
-
-    // --- Current row --------------------------------------------------------------------
-    template <ColumnValue T>
-    std::optional<T> Get(std::size_t column) const;
-    template <ColumnValue T>
-    std::optional<T> Get(std::string_view column) const {
-        return Get<T>(ColumnIndex(column));
+    [[nodiscard]] T& value() & {
+        RequireValue();
+        return std::get<0>(state_);
     }
-    // Like Get, but SQL NULL throws Error(kNullValue).
-    template <ColumnValue T>
-    T Value(std::size_t column) const;
-    template <ColumnValue T>
-    T Value(std::string_view column) const {
-        return Value<T>(ColumnIndex(column));
+    [[nodiscard]] const T& value() const& {
+        RequireValue();
+        return std::get<0>(state_);
     }
-    bool IsNull(std::size_t column) const;
-
-    // Reads a BYTE/TEXT/Smart-LOB column into buffer; returns bytes read.
-    std::size_t ReadLob(std::size_t column, std::span<std::uint8_t> buffer) const;
-    // Streams a binary column in chunks. The callback returns false to stop.
-    void StreamBytes(std::size_t column,
-                     std::size_t chunk_size,
-                     const std::function<bool(std::span<const std::uint8_t>)>& on_chunk) const;
-
-    // --- Columns ------------------------------------------------------------------------
-    std::size_t column_count() const;
-    std::string column_name(std::size_t column) const;
-    ColumnType column_type(std::size_t column) const;
-    // Case-insensitive lookup; throws Error(kInvalidArgument) for an unknown name.
-    std::size_t ColumnIndex(std::string_view name) const;
-    std::optional<std::size_t> FindColumn(std::string_view name) const;
-    Descriptor descriptor() const;
-
-    // --- Statement outcome --------------------------------------------------------------
-    // Rows affected or returned; for queries valid only after Next() returned false.
-    std::int64_t rows_affected() const;
-    std::optional<std::int64_t> generated_serial() const;
-    std::optional<std::int64_t> generated_serial8() const;
-
-    // --- Scrolling (QueryOptions::cursor_type = kScrollInsensitive) ----------------------
-    bool Previous();
-    bool First();
-    bool Last();
-    bool Absolute(int row_1based);
-    bool Relative(int offset);
-    int row_number() const;
-
-    sqli_result* native() const noexcept { return result_; }
-    sqli_conn* connection() const noexcept { return conn_; }
-
- protected:
-    sqli_result* result_;  // OWNERSHIP: borrowed here, owned by Result
-    sqli_conn* conn_;      // OWNERSHIP: borrowed, used for diagnostics
-};
-
-class ResultRef::Iterator {
- public:
-    using iterator_category = std::input_iterator_tag;
-    using value_type = ResultRef;
-    using difference_type = std::ptrdiff_t;
-    using pointer = const ResultRef*;
-    using reference = const ResultRef&;
-
-    Iterator() noexcept = default;
-    explicit Iterator(ResultRef* result) noexcept : result_(result) {}
-
-    reference operator*() const noexcept { return *result_; }
-    pointer operator->() const noexcept { return result_; }
-    Iterator& operator++() {
-        if (!result_->Next()) result_ = nullptr;
-        return *this;
+    [[nodiscard]] T&& value() && {
+        RequireValue();
+        return std::get<0>(std::move(state_));
     }
-    void operator++(int) { ++*this; }
-    friend bool operator==(const Iterator& a, const Iterator& b) noexcept {
-        return a.result_ == b.result_;
+    T& operator*() & { return value(); }
+    const T& operator*() const& { return value(); }
+    T&& operator*() && { return std::move(*this).value(); }
+    T* operator->() { return &value(); }
+    const T* operator->() const { return &value(); }
+
+    [[nodiscard]] const Error& error() const& {
+        if (ok()) detail::FailPrecondition("Result::error() called on a value");
+        return std::get<1>(state_);
     }
 
  private:
-    ResultRef* result_ = nullptr;
+    void RequireValue() const {
+        if (!ok()) detail::FailPrecondition("Result::value() called on an error");
+    }
+
+    std::variant<T, Error> state_;
 };
 
-// An owned result of Session::Query. Move-only; must not outlive its connection.
-class Result : public ResultRef {
+// Success or an Error.
+template <>
+class [[nodiscard]] Result<void> {
  public:
-    Result(sqli_result* adopted, sqli_conn* conn) noexcept : ResultRef(adopted, conn) {}
-    Result(Result&& other) noexcept;
-    Result& operator=(Result&& other) noexcept;
-    Result(const Result&) = delete;
-    Result& operator=(const Result&) = delete;
-    ~Result();
+    Result() = default;
+    Result(Error error) : error_(std::move(error)), failed_(true) {}  // NOLINT
+
+    [[nodiscard]] bool ok() const noexcept { return !failed_; }
+    explicit operator bool() const noexcept { return ok(); }
+
+    [[nodiscard]] const Error& error() const& {
+        if (!failed_) detail::FailPrecondition("Status::error() called on success");
+        return error_;
+    }
+
+ private:
+    Error error_{StatusCode::kOk, ""};
+    bool failed_ = false;
 };
 
-// --- Template definitions -----------------------------------------------------------------
+using Status = Result<void>;
 
-namespace detail {
-// One overload per ColumnValue type; `out` stays empty for SQL NULL.
-void GetValue(sqli_result* result, sqli_conn* conn, std::size_t column, std::optional<bool>& out);
-void GetValue(sqli_result* result,
-              sqli_conn* conn,
-              std::size_t column,
-              std::optional<std::int16_t>& out);
-void GetValue(sqli_result* result,
-              sqli_conn* conn,
-              std::size_t column,
-              std::optional<std::int32_t>& out);
-void GetValue(sqli_result* result,
-              sqli_conn* conn,
-              std::size_t column,
-              std::optional<std::int64_t>& out);
-void GetValue(sqli_result* result, sqli_conn* conn, std::size_t column, std::optional<double>& out);
-void GetValue(sqli_result* result,
-              sqli_conn* conn,
-              std::size_t column,
-              std::optional<std::string>& out);
-void GetValue(sqli_result* result, sqli_conn* conn, std::size_t column, std::optional<Bytes>& out);
-void GetValue(sqli_result* result,
-              sqli_conn* conn,
-              std::size_t column,
-              std::optional<Decimal>& out);
-void GetValue(sqli_result* result, sqli_conn* conn, std::size_t column, std::optional<Date>& out);
-void GetValue(sqli_result* result,
-              sqli_conn* conn,
-              std::size_t column,
-              std::optional<DateTime>& out);
-void GetValue(sqli_result* result,
-              sqli_conn* conn,
-              std::size_t column,
-              std::optional<Interval>& out);
-void GetValue(sqli_result* result,
-              sqli_conn* conn,
-              std::size_t column,
-              std::optional<Timestamp>& out);
-[[noreturn]] void ThrowNull(std::size_t column);
-}  // namespace detail
-
-template <ColumnValue T>
-std::optional<T> ResultRef::Get(std::size_t column) const {
-    std::optional<T> value;
-    detail::GetValue(result_, conn_, column, value);
-    return value;
-}
-
-template <ColumnValue T>
-T ResultRef::Value(std::size_t column) const {
-    std::optional<T> value = Get<T>(column);
-    if (!value) detail::ThrowNull(column);
-    return std::move(*value);
+[[nodiscard]] inline Status OkStatus() {
+    return Status();
 }
 
 }  // namespace sqlixx
+
+#endif  // SQLIXX_RESULT_H_

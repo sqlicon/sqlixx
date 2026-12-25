@@ -12,262 +12,266 @@ namespace sqlixx {
 
 namespace {
 
-sqli_sblob_t* Valid(sqli_sblob_t* lob) {
-    if (lob == nullptr) throw Error(Status::kInvalidState, "sblob: moved-from");
-    return lob;
-}
+// libsqli marks unspecified numeric creation settings with -1.
+constexpr std::int64_t kUnspecified = -1;
+// Chunk size of SblobReader::ReadAll.
+constexpr std::size_t kReadAllChunkBytes = 64 * 1024;
 
 }  // namespace
 
 // --- Sblob --------------------------------------------------------------------------------
 
-Sblob Sblob::Create(Session& session, SblobType type, const SblobOptions& options) {
+Result<Sblob> Sblob::Create(Session& session, SblobType type, const SblobOptions& options) {
+    if (options.sbspace && options.sbspace->find('\0') != std::string::npos) {
+        return detail::MakeLocalError(
+            StatusCode::kInvalidArgument, "sblob create", "sbspace contains a NUL character");
+    }
     sqli_sblob_options raw{};
     raw.sbspace = options.sbspace ? options.sbspace->c_str() : nullptr;
-    raw.estimated_bytes = options.estimated_bytes.value_or(-1);
-    raw.maximum_bytes = options.maximum_bytes.value_or(-1);
-    raw.extent_kib = options.extent_kib.value_or(-1);
+    raw.estimated_bytes = options.estimated_bytes.value_or(kUnspecified);
+    raw.maximum_bytes = options.maximum_bytes.value_or(kUnspecified);
+    raw.extent_kib = static_cast<std::int32_t>(options.extent_kib.value_or(kUnspecified));
     raw.create_flags = options.create_flags;
     raw.open_mode = static_cast<int>(options.open_mode);
+    sqli_conn* conn = session.native();
     sqli_sblob_t* lob = nullptr;
-    detail::Check(
-        sqli_sblob_create(session.native(), static_cast<sqli_sblob_type>(type), &raw, &lob),
-        session.native(),
-        "sblob create");
-    return Sblob(lob, session.native());
+    Status created =
+        detail::Check(sqli_sblob_create(conn, static_cast<sqli_sblob_type>(type), &raw, &lob),
+                      conn,
+                      "sblob create");
+    if (!created.ok()) return created.error();
+    return Sblob(detail::SblobHandle(lob, {conn}));
 }
 
-Sblob::Sblob(Sblob&& other) noexcept
-    : lob_(std::exchange(other.lob_, nullptr)), conn_(other.conn_) {}
-
-Sblob& Sblob::operator=(Sblob&& other) noexcept {
-    if (this != &other) {
-        Reset();
-        lob_ = std::exchange(other.lob_, nullptr);
-        conn_ = other.conn_;
-    }
-    return *this;
+Status Sblob::Write(std::span<const std::uint8_t> data) {
+    return detail::Check(sqli_sblob_write_buffer(conn(), handle_.get(), data.data(), data.size()),
+                         conn(),
+                         "sblob write");
 }
 
-Sblob::~Sblob() {
-    Reset();
-}
-
-void Sblob::Reset() noexcept {
-    if (lob_ == nullptr) return;
-    bool open = false;
-    if (sqli_sblob_is_open(lob_, &open) == SQLI_OK && open) sqli_sblob_close_created(conn_, lob_);
-    sqli_sblob_destroy(lob_);
-    lob_ = nullptr;
-}
-
-void Sblob::Write(std::span<const std::uint8_t> data) {
-    detail::Check(sqli_sblob_write_buffer(conn_, Valid(lob_), data.data(), data.size()),
-                  conn_,
-                  "sblob write");
-}
-
-std::uint64_t Sblob::WriteStream(
-    const std::function<std::size_t(std::span<std::uint8_t>)>& source) {
+Result<std::uint64_t> Sblob::WriteStream(
+    const std::function<Result<std::size_t>(std::span<std::uint8_t> buffer)>& source) {
     struct Context {
-        const std::function<std::size_t(std::span<std::uint8_t>)>* source;
-        std::exception_ptr error;
-    } context{&source, nullptr};
-    auto trampoline = [](void* ctx, unsigned char* buffer, size_t capacity, size_t* read) {
-        auto* state = static_cast<Context*>(ctx);
+        const std::function<Result<std::size_t>(std::span<std::uint8_t>)>* source;
+        std::optional<Error> failure;
+    } context{&source, std::nullopt};
+    // System boundary: the C library must not see a C++ exception.
+    auto trampoline = [](void* opaque, unsigned char* buffer, size_t capacity, size_t* supplied) {
+        auto* state = static_cast<Context*>(opaque);
         try {
-            const std::size_t n = (*state->source)({buffer, capacity});
-            if (n > capacity) return SQLI_OUT_OF_RANGE;
-            *read = n;
+            Result<std::size_t> n = (*state->source)({buffer, capacity});
+            if (!n.ok()) {
+                state->failure = n.error();
+                return SQLI_CANCELED;
+            }
+            if (*n > capacity) {
+                state->failure = detail::MakeLocalError(
+                    StatusCode::kOutOfRange, "sblob write", "source overran its buffer");
+                return SQLI_OUT_OF_RANGE;
+            }
+            *supplied = *n;
             return SQLI_OK;
+        } catch (const std::exception& e) {
+            state->failure = Error(StatusCode::kError, std::string("sblob source: ") + e.what());
         } catch (...) {
-            state->error = std::current_exception();
-            return SQLI_CANCELED;
+            state->failure = Error(StatusCode::kError, "sblob source: unknown exception");
         }
+        return SQLI_CANCELED;
     };
     uint64_t written = 0;
-    sqli_status status =
-        sqli_sblob_write_stream(conn_, Valid(lob_), trampoline, &context, &written);
-    if (context.error) std::rethrow_exception(context.error);
-    detail::Check(status, conn_, "sblob write");
+    const sqli_status status =
+        sqli_sblob_write_stream(conn(), handle_.get(), trampoline, &context, &written);
+    if (context.failure) return *context.failure;
+    if (status != SQLI_OK) return detail::MakeError(status, conn(), "sblob write");
     return written;
 }
 
-void Sblob::Close() {
-    detail::Check(sqli_sblob_close_created(conn_, Valid(lob_)), conn_, "sblob close");
+Status Sblob::Close() {
+    return detail::Check(sqli_sblob_close_created(conn(), handle_.get()), conn(), "sblob close");
 }
 
-void Sblob::Release() {
-    detail::Check(sqli_sblob_release(conn_, Valid(lob_)), conn_, "sblob release");
+Status Sblob::Release() {
+    return detail::Check(sqli_sblob_release(conn(), handle_.get()), conn(), "sblob release");
 }
 
-bool Sblob::is_open() const {
+Result<bool> Sblob::is_open() const {
     bool open = false;
-    detail::Check(sqli_sblob_is_open(Valid(lob_), &open), nullptr, "sblob state");
+    Status status = detail::Check(sqli_sblob_is_open(handle_.get(), &open), nullptr, "sblob state");
+    if (!status.ok()) return status.error();
     return open;
 }
 
-SblobType Sblob::type() const {
+Result<SblobType> Sblob::type() const {
     sqli_sblob_type type = SQLI_SBLOB_BLOB;
-    detail::Check(sqli_sblob_get_type(Valid(lob_), &type), nullptr, "sblob type");
+    Status status = detail::Check(sqli_sblob_get_type(handle_.get(), &type), nullptr, "sblob type");
+    if (!status.ok()) return status.error();
     return static_cast<SblobType>(type);
 }
 
 // --- SblobReader --------------------------------------------------------------------------
 
-SblobReader::SblobReader(Session& session, const Sblob& source) : reader_(nullptr) {
-    detail::Check(sqli_sblob_reader_open(session.native(), Valid(source.native()), &reader_),
-                  session.native(),
-                  "sblob reader open");
+Result<SblobReader> SblobReader::Open(Session& session, const Sblob& source) {
+    sqli_sblob_read_cursor_t* raw = nullptr;
+    Status status = detail::Check(sqli_sblob_reader_open(session.native(), source.native(), &raw),
+                                  session.native(),
+                                  "sblob reader open");
+    if (!status.ok()) return status.error();
+    return SblobReader(detail::SblobReaderHandle(raw));
 }
 
-SblobReader::SblobReader(SblobReader&& other) noexcept
-    : reader_(std::exchange(other.reader_, nullptr)) {}
-
-SblobReader& SblobReader::operator=(SblobReader&& other) noexcept {
-    if (this != &other) {
-        Reset();
-        reader_ = std::exchange(other.reader_, nullptr);
-    }
-    return *this;
-}
-
-SblobReader::~SblobReader() {
-    Reset();
-}
-
-void SblobReader::Reset() noexcept {
-    if (reader_ == nullptr) return;
-    sqli_sblob_reader_close(reader_);
-    sqli_sblob_reader_destroy(reader_);
-    reader_ = nullptr;
-}
-
-namespace {
-
-sqli_sblob_read_cursor_t* Valid(sqli_sblob_read_cursor_t* reader) {
-    if (reader == nullptr) throw Error(Status::kInvalidState, "sblob reader: moved-from");
-    return reader;
-}
-
-}  // namespace
-
-std::size_t SblobReader::Read(std::span<std::uint8_t> buffer) {
+Result<std::size_t> SblobReader::Read(std::span<std::uint8_t> buffer) {
     size_t read = 0;
-    detail::Check(sqli_sblob_reader_read(Valid(reader_), buffer.data(), buffer.size(), &read),
-                  nullptr,
-                  "sblob read");
+    Status status =
+        detail::Check(sqli_sblob_reader_read(handle_.get(), buffer.data(), buffer.size(), &read),
+                      nullptr,
+                      "sblob read");
+    if (!status.ok()) return status.error();
     return read;
 }
 
-std::size_t SblobReader::ReadSeek(std::int64_t relative_offset, std::span<std::uint8_t> buffer) {
+Result<std::size_t> SblobReader::ReadSeek(std::int64_t relative_offset,
+                                          std::span<std::uint8_t> buffer) {
     size_t read = 0;
-    detail::Check(sqli_sblob_reader_read_seek(
-                      Valid(reader_), relative_offset, buffer.data(), buffer.size(), &read),
-                  nullptr,
-                  "sblob read");
+    Status status =
+        detail::Check(sqli_sblob_reader_read_seek(
+                          handle_.get(), relative_offset, buffer.data(), buffer.size(), &read),
+                      nullptr,
+                      "sblob read");
+    if (!status.ok()) return status.error();
     return read;
 }
 
-std::vector<std::uint8_t> SblobReader::ReadAll() {
+Result<std::vector<std::uint8_t>> SblobReader::ReadAll() {
     std::vector<std::uint8_t> data;
-    std::vector<std::uint8_t> chunk(64 * 1024);
-    for (;;) {
-        const std::size_t n = Read(chunk);
-        if (n == 0) break;
-        data.insert(data.end(), chunk.begin(), chunk.begin() + static_cast<std::ptrdiff_t>(n));
+    std::vector<std::uint8_t> chunk(kReadAllChunkBytes);
+    while (true) {
+        Result<std::size_t> n = Read(chunk);
+        if (!n.ok()) return n.error();
+        if (*n == 0) return data;
+        data.insert(data.end(), chunk.begin(), chunk.begin() + static_cast<std::ptrdiff_t>(*n));
     }
-    return data;
 }
 
-void SblobReader::Close() {
-    detail::Check(sqli_sblob_reader_close(Valid(reader_)), nullptr, "sblob reader close");
+Status SblobReader::Close() {
+    return detail::Check(sqli_sblob_reader_close(handle_.get()), nullptr, "sblob reader close");
 }
 
 // --- LoDescriptor -------------------------------------------------------------------------
 
-LoDescriptor LoDescriptor::Open(Session& session, const std::string& locator_hex, LoMode mode) {
+namespace {
+
+template <class OpenFn>
+Result<int> OpenDescriptor(OpenFn open, sqli_conn* conn, std::string_view text) {
+    Result<std::string> c_text = detail::ToCString(text, "lo open");
+    if (!c_text.ok()) return c_text.error();
     int fd = -1;
-    detail::Check(sqli_sblob_open(session.native(),
-                                  detail::CString(locator_hex, "lo open").c_str(),
-                                  static_cast<int>(mode),
-                                  &fd),
-                  session.native(),
-                  "lo open");
-    return LoDescriptor(session.native(), fd);
+    Status status = detail::Check(open(c_text->c_str(), &fd), conn, "lo open");
+    if (!status.ok()) return status.error();
+    return fd;
 }
 
-LoDescriptor LoDescriptor::OpenClob(Session& session, const std::string& locator_hex, LoMode mode) {
-    int fd = -1;
-    detail::Check(sqli_sblob_open_clob(session.native(),
-                                       detail::CString(locator_hex, "lo open").c_str(),
-                                       static_cast<int>(mode),
-                                       &fd),
-                  session.native(),
-                  "lo open");
-    return LoDescriptor(session.native(), fd);
+}  // namespace
+
+Result<LoDescriptor> LoDescriptor::Open(Session& session,
+                                        const std::string& locator_hex,
+                                        LoMode mode) {
+    sqli_conn* conn = session.native();
+    Result<int> fd = OpenDescriptor(
+        [conn, mode](const char* locator, int* out) {
+            return sqli_sblob_open(conn, locator, static_cast<int>(mode), out);
+        },
+        conn,
+        locator_hex);
+    if (!fd.ok()) return fd.error();
+    return LoDescriptor(conn, *fd);
 }
 
-LoDescriptor LoDescriptor::OpenQuery(Session& session, const std::string& open_sql) {
-    int fd = -1;
-    detail::Check(
-        sqli_sblob_open_query(session.native(), detail::CString(open_sql, "lo open").c_str(), &fd),
-        session.native(),
-        "lo open");
-    return LoDescriptor(session.native(), fd);
+Result<LoDescriptor> LoDescriptor::OpenClob(Session& session,
+                                            const std::string& locator_hex,
+                                            LoMode mode) {
+    sqli_conn* conn = session.native();
+    Result<int> fd = OpenDescriptor(
+        [conn, mode](const char* locator, int* out) {
+            return sqli_sblob_open_clob(conn, locator, static_cast<int>(mode), out);
+        },
+        conn,
+        locator_hex);
+    if (!fd.ok()) return fd.error();
+    return LoDescriptor(conn, *fd);
+}
+
+Result<LoDescriptor> LoDescriptor::OpenQuery(Session& session, const std::string& open_sql) {
+    sqli_conn* conn = session.native();
+    Result<int> fd = OpenDescriptor(
+        [conn](const char* sql, int* out) { return sqli_sblob_open_query(conn, sql, out); },
+        conn,
+        open_sql);
+    if (!fd.ok()) return fd.error();
+    return LoDescriptor(conn, *fd);
 }
 
 LoDescriptor::LoDescriptor(LoDescriptor&& other) noexcept
-    : conn_(other.conn_), fd_(std::exchange(other.fd_, -1)) {}
+    : conn_(other.conn_), fd_(std::exchange(other.fd_, kClosed)) {}
 
 LoDescriptor& LoDescriptor::operator=(LoDescriptor&& other) noexcept {
     if (this != &other) {
-        Reset();
+        CloseQuietly();
         conn_ = other.conn_;
-        fd_ = std::exchange(other.fd_, -1);
+        fd_ = std::exchange(other.fd_, kClosed);
     }
     return *this;
 }
 
 LoDescriptor::~LoDescriptor() {
-    Reset();
+    CloseQuietly();
 }
 
-void LoDescriptor::Reset() noexcept {
-    if (fd_ < 0) return;
-    sqli_sblob_close(conn_, fd_);
-    fd_ = -1;
+void LoDescriptor::CloseQuietly() noexcept {
+    if (fd_ == kClosed) return;
+    // Best effort; Close() reports failures.
+    (void)sqli_sblob_close(conn_, std::exchange(fd_, kClosed));
 }
 
-std::size_t LoDescriptor::Read(std::span<std::uint8_t> buffer) {
-    if (fd_ < 0) throw Error(Status::kInvalidState, "lo: closed");
+namespace {
+
+Error ClosedDescriptor(std::string_view operation) {
+    return detail::MakeLocalError(StatusCode::kInvalidState, operation, "descriptor is closed");
+}
+
+}  // namespace
+
+Result<std::size_t> LoDescriptor::Read(std::span<std::uint8_t> buffer) {
+    if (fd_ == kClosed) return ClosedDescriptor("lo read");
     size_t read = 0;
-    detail::Check(
+    Status status = detail::Check(
         sqli_sblob_read(conn_, fd_, buffer.data(), buffer.size(), &read), conn_, "lo read");
+    if (!status.ok()) return status.error();
     return read;
 }
 
-std::size_t LoDescriptor::ReadAt(std::int64_t offset, std::span<std::uint8_t> buffer) {
-    if (fd_ < 0) throw Error(Status::kInvalidState, "lo: closed");
+Result<std::size_t> LoDescriptor::ReadAt(std::int64_t offset, std::span<std::uint8_t> buffer) {
+    if (fd_ == kClosed) return ClosedDescriptor("lo read");
     size_t read = 0;
-    detail::Check(sqli_sblob_read_seek(conn_, fd_, offset, buffer.data(), buffer.size(), &read),
-                  conn_,
-                  "lo read");
+    Status status =
+        detail::Check(sqli_sblob_read_seek(conn_, fd_, offset, buffer.data(), buffer.size(), &read),
+                      conn_,
+                      "lo read");
+    if (!status.ok()) return status.error();
     return read;
 }
 
-std::size_t LoDescriptor::Write(std::span<const std::uint8_t> data) {
-    if (fd_ < 0) throw Error(Status::kInvalidState, "lo: closed");
+Result<std::size_t> LoDescriptor::Write(std::span<const std::uint8_t> data) {
+    if (fd_ == kClosed) return ClosedDescriptor("lo write");
     size_t written = 0;
-    detail::Check(
+    Status status = detail::Check(
         sqli_sblob_write(conn_, fd_, data.data(), data.size(), &written), conn_, "lo write");
+    if (!status.ok()) return status.error();
     return written;
 }
 
-void LoDescriptor::Close() {
-    if (fd_ < 0) return;
-    const int fd = std::exchange(fd_, -1);
-    detail::Check(sqli_sblob_close(conn_, fd), conn_, "lo close");
+Status LoDescriptor::Close() {
+    if (fd_ == kClosed) return ClosedDescriptor("lo close");
+    return detail::Check(sqli_sblob_close(conn_, std::exchange(fd_, kClosed)), conn_, "lo close");
 }
 
 }  // namespace sqlixx

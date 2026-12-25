@@ -1,28 +1,33 @@
 // Connections: the operations of an open connection (Session), the owning Connection, and
-// RAII transaction / savepoint guards.
-#pragma once
+// transaction / savepoint guards.
+#ifndef SQLIXX_SESSION_H_
+#define SQLIXX_SESSION_H_
 
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
 
-#include "sqlixx/error.h"
+#include "sqlixx/handles.h"
 #include "sqlixx/result.h"
+#include "sqlixx/result_set.h"
 #include "sqlixx/statement.h"
 #include "sqlixx/types.h"
 
-struct sqli_conn;
-
 namespace sqlixx {
 
-// Operations on an open connection, independent of who owns it (Connection or
-// PooledConnection). Not copyable; pass it by reference.
+// Client buffer of an insert cursor when none is given.
+inline constexpr std::size_t kDefaultInsertCursorBufferBytes = 32 * 1024;
+
+// Operations on an open connection, independent of its owner (Connection or
+// PooledConnection). Passed by reference; neither copyable nor movable on its own.
 //
-// A connection is not thread safe: synchronize all use of one connection and of every
-// result, statement and LOB handle created from it. Those objects borrow the connection and
+// A connection is not thread safe: synchronize all use of one connection and of every result
+// set, statement and LOB handle created from it. Those objects borrow the connection and
 // must be destroyed before it.
 class Session {
  public:
@@ -30,128 +35,142 @@ class Session {
     Session& operator=(const Session&) = delete;
 
     // --- Direct SQL -----------------------------------------------------------------------
-    Result Query(std::string_view sql);
-    Result Query(std::string_view sql, const QueryOptions& options);
-    Result QueryWithRetry(std::string_view sql, std::uint32_t max_retries);
+    [[nodiscard]] Result<ResultSet> Query(std::string_view sql);
+    [[nodiscard]] Result<ResultSet> Query(std::string_view sql, const QueryOptions& options);
+    [[nodiscard]] Result<ResultSet> QueryWithRetry(std::string_view sql, std::uint32_t max_retries);
     // Executes a statement without result rows and returns the affected row count.
-    std::int64_t Execute(std::string_view sql);
-    // Streams rows without buffering the result; on_row returns false to stop early.
-    // Returns the number of rows delivered. Exceptions thrown by on_row propagate.
-    std::int64_t QueryStream(std::string_view sql,
-                             const std::function<bool(const ResultRef&)>& on_row);
-    // Executes several statements in one round trip, reporting each one.
-    BatchResult ExecuteBatch(const std::vector<std::string>& statements);
+    [[nodiscard]] Result<std::int64_t> Execute(std::string_view sql);
+    // Streams rows without buffering the result. `on_row` returns true to continue, false to
+    // stop early, or an error to abort. Returns the number of rows delivered.
+    [[nodiscard]] Result<std::int64_t> QueryStream(
+        std::string_view sql, const std::function<Result<bool>(const ResultSetRef& row)>& on_row);
+    // Executes several statements in one round trip and reports each one.
+    [[nodiscard]] Result<BatchResult> ExecuteBatch(const std::vector<std::string>& statements);
 
     // --- Prepared statements --------------------------------------------------------------
-    Statement Prepare(std::string_view sql);
-    Statement PrepareWithRetry(std::string_view sql, std::uint32_t max_retries);
-    Statement PrepareGeneratedKeys(std::string_view sql);
-    CallableStatement PrepareCall(std::string_view sql);
-    InsertCursor OpenInsertCursor(std::string_view sql, std::size_t buffer_bytes = 32 * 1024);
+    [[nodiscard]] Result<Statement> Prepare(std::string_view sql);
+    [[nodiscard]] Result<Statement> PrepareWithRetry(std::string_view sql,
+                                                     std::uint32_t max_retries);
+    [[nodiscard]] Result<Statement> PrepareGeneratedKeys(std::string_view sql);
+    [[nodiscard]] Result<CallableStatement> PrepareCall(std::string_view sql);
+    [[nodiscard]] Result<InsertCursor> OpenInsertCursor(
+        std::string_view sql, std::size_t buffer_bytes = kDefaultInsertCursorBufferBytes);
 
-    // --- Transactions ---------------------------------------------------------------------
-    // Prefer the Transaction guard below.
-    void Begin();
-    void Commit();
-    void Rollback();
-    bool in_transaction() const;
-    void SetAutocommit(bool on);
-    bool autocommit() const;
-    void SetIsolation(Isolation level);
-    Isolation isolation() const;
-    // seconds >= 0: SET LOCK MODE TO WAIT seconds; negative: NOT WAIT.
-    void SetLockWait(int seconds);
+    // --- Transactions (prefer the Transaction guard) --------------------------------------
+    [[nodiscard]] Status Begin();
+    [[nodiscard]] Status Commit();
+    [[nodiscard]] Status Rollback();
+    [[nodiscard]] bool in_transaction() const;
+    [[nodiscard]] Status SetAutocommit(bool enabled);
+    [[nodiscard]] bool autocommit() const;
+    [[nodiscard]] Status SetIsolation(Isolation level);
+    [[nodiscard]] Isolation isolation() const;
+    // SET LOCK MODE TO WAIT `wait` seconds; std::nullopt selects NOT WAIT.
+    [[nodiscard]] Status SetLockWait(std::optional<std::chrono::seconds> wait);
 
     // --- Behaviour ------------------------------------------------------------------------
-    void SetTrimTrailingSpaces(bool enabled);
-    bool trim_trailing_spaces() const;
-    void SetStrictProtocol(bool enabled);
-    bool strict_protocol() const;
+    [[nodiscard]] Status SetTrimTrailingSpaces(bool enabled);
+    [[nodiscard]] bool trim_trailing_spaces() const;
+    [[nodiscard]] Status SetStrictProtocol(bool enabled);
+    [[nodiscard]] bool strict_protocol() const;
     // Defaults for Query() without options.
-    void SetCursorType(CursorType type);
-    CursorType cursor_type() const;
-    void SetHoldability(Holdability holdability);
-    Holdability holdability() const;
+    [[nodiscard]] Status SetCursorType(CursorType type);
+    [[nodiscard]] CursorType cursor_type() const;
+    [[nodiscard]] Status SetHoldability(Holdability holdability);
+    [[nodiscard]] Holdability holdability() const;
 
-    // --- Diagnostics ----------------------------------------------------------------------
-    ErrorInfo last_error() const;
-    bool last_error_retryable() const;
-    ErrorClass last_error_class() const;
-    RetryAdvice RecommendRetry(std::uint32_t attempt) const;
+    // --- Diagnostics of the last failed operation -----------------------------------------
+    [[nodiscard]] bool last_error_retryable() const;
+    [[nodiscard]] Result<ErrorClass> ClassifyLastError() const;
+    [[nodiscard]] Result<RetryAdvice> RecommendRetry(std::uint32_t attempt) const;
 
-    sqli_conn* native() const noexcept { return conn_; }
+    [[nodiscard]] sqli_conn* native() const noexcept { return conn_; }
 
  protected:
+    // `conn` must not be null.
     explicit Session(sqli_conn* conn) noexcept : conn_(conn) {}
     ~Session() = default;
+    void Rebind(sqli_conn* conn) noexcept { conn_ = conn; }
 
-    sqli_conn* conn_;  // OWNERSHIP: borrowed here, owned by the derived class
-
-    friend class Savepoint;
+ private:
+    sqli_conn* conn_;  // OWNERSHIP: borrowed, owned by the derived class
 };
 
-// An owned connection. Move-only. The destructor closes and frees it.
+// An owned, open connection. Move-only; the destructor closes it.
 //
-//   auto db = sqlixx::Connection::Open(params);
-//   auto rows = db.Query("SELECT tabname FROM systables");
+//   Result<Connection> db = Connection::Open(params);
+//   if (!db.ok()) return db.error();
+//   Result<ResultSet> tables = db->Query(kListTablesSql);
 class Connection : public Session {
  public:
-    // An unconnected handle.
-    Connection();
-    static Connection Open(const ConnectParams& params);
+    // Validates `params` (hostname, service as a TCP port, database, username) and connects.
+    [[nodiscard]] static Result<Connection> Open(const ConnectParams& params);
     // "informix+onsoctcp://host:9088/db?INFORMIXSERVER=ol_informix"
-    static Connection OpenUri(std::string_view uri,
-                              std::string_view username,
-                              std::string_view password);
+    [[nodiscard]] static Result<Connection> OpenUri(std::string_view uri,
+                                                    std::string_view username,
+                                                    std::string_view password);
 
     Connection(Connection&& other) noexcept;
     Connection& operator=(Connection&& other) noexcept;
-    ~Connection();
+    ~Connection() = default;
 
-    void Connect(const ConnectParams& params);
-    void ConnectUri(std::string_view uri, std::string_view username, std::string_view password);
-    // Closes the session; the handle can connect again.
-    void Close() noexcept;
+ private:
+    explicit Connection(detail::ConnectionHandle handle) noexcept;
+
+    detail::ConnectionHandle handle_;
 };
 
-// Begins a transaction and rolls it back on destruction unless Commit() was called.
+// Begins a transaction; rolls it back on destruction unless Commit() or Rollback() was called.
+// A rollback in the destructor cannot report failure; call Rollback() to observe it.
 //
-//   sqlixx::Transaction tx(db);
-//   db.Execute("UPDATE ...");
-//   tx.Commit();
+//   Result<Transaction> tx = Transaction::Begin(db);
+//   ...
+//   return tx->Commit();
 class Transaction {
  public:
-    explicit Transaction(Session& session);
+    [[nodiscard]] static Result<Transaction> Begin(Session& session);
+    Transaction(Transaction&& other) noexcept;
+    Transaction& operator=(Transaction&&) = delete;
     Transaction(const Transaction&) = delete;
     Transaction& operator=(const Transaction&) = delete;
     ~Transaction();
 
-    void Commit();
-    void Rollback();
-    bool active() const noexcept { return active_; }
+    [[nodiscard]] Status Commit();
+    [[nodiscard]] Status Rollback();
+    [[nodiscard]] bool active() const noexcept { return session_ != nullptr; }
 
  private:
-    Session& session_;
-    bool active_ = true;
+    explicit Transaction(Session& session) noexcept : session_(&session) {}
+
+    Session* session_;  // OWNERSHIP: borrowed; null once finished
 };
 
-// A savepoint inside an open transaction. Rolls back to it on destruction unless Release()
-// was called.
+// A savepoint inside an open transaction; rolls back to it on destruction unless Release() or
+// Rollback() was called.
 class Savepoint {
  public:
-    Savepoint(Session& session, std::string name, bool unique = false);
+    // Savepoint names follow SQL identifier rules (letters, digits, '_').
+    [[nodiscard]] static Result<Savepoint> Set(Session& session,
+                                               std::string name,
+                                               bool unique = false);
+    Savepoint(Savepoint&& other) noexcept;
+    Savepoint& operator=(Savepoint&&) = delete;
     Savepoint(const Savepoint&) = delete;
     Savepoint& operator=(const Savepoint&) = delete;
     ~Savepoint();
 
-    void Release();
-    void Rollback();
-    const std::string& name() const noexcept { return name_; }
+    [[nodiscard]] Status Release();
+    [[nodiscard]] Status Rollback();
+    [[nodiscard]] const std::string& name() const noexcept { return name_; }
 
  private:
-    Session& session_;
+    Savepoint(Session& session, std::string name) noexcept
+        : session_(&session), name_(std::move(name)) {}
+
+    Session* session_;  // OWNERSHIP: borrowed; null once finished
     std::string name_;
-    bool active_ = true;
 };
 
 }  // namespace sqlixx
+
+#endif  // SQLIXX_SESSION_H_

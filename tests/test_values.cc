@@ -1,136 +1,160 @@
 // Value types: no server required.
 #include <chrono>
+#include <compare>
 
 #include <gtest/gtest.h>
 
 #include "sqlixx/sqlixx.h"
+#include "test_util.h"
 
 namespace sqlixx {
 namespace {
 
-TEST(Decimal, DefaultIsNull) {
-    Decimal value;
-    EXPECT_TRUE(value.is_null());
-    EXPECT_THROW(value.ToString(), Error);
+using std::chrono::December;
+using std::chrono::sys_days;
+using namespace std::chrono_literals;
+
+TEST(Decimal, DefaultIsZero) {
+    const Decimal zero;
+    ASSERT_OK_AND_ASSIGN(const std::string text, zero.ToString());
+    EXPECT_EQ(text, "0");
+    EXPECT_EQ(zero.scale(), 0);
 }
 
 TEST(Decimal, ParsesAndFormatsExactly) {
-    Decimal value = Decimal::Parse("-12345678901234567890.0012");
-    EXPECT_FALSE(value.is_null());
-    EXPECT_EQ(value.ToString(), "-12345678901234567890.0012");
-    EXPECT_EQ(Decimal::FromInt(12345, 2).ToString(), "123.45");
+    ASSERT_OK_AND_ASSIGN(const Decimal value, Decimal::Parse("-12345678901234567890.0012"));
+    EXPECT_TRUE(value.negative());
+    EXPECT_EQ(value.scale(), 4);
+    ASSERT_OK_AND_ASSIGN(const std::string text, value.ToString());
+    EXPECT_EQ(text, "-12345678901234567890.0012");
+
+    ASSERT_OK_AND_ASSIGN(const Decimal price, Decimal::FromInt(12345, 2));
+    ASSERT_OK_AND_ASSIGN(const std::string price_text, price.ToString());
+    EXPECT_EQ(price_text, "123.45");
 }
 
 TEST(Decimal, RejectsMalformedText) {
-    try {
-        Decimal::Parse("12,5");
-        FAIL() << "expected an error";
-    } catch (const Error& error) {
-        EXPECT_EQ(error.status(), Status::kInvalidArgument);
-        EXPECT_EQ(error.sqlcode(), 0);
-    }
+    const Result<Decimal> value = Decimal::Parse("12,5");
+    EXPECT_ERROR_CODE(value, StatusCode::kInvalidArgument);
+    EXPECT_EQ(value.error().sqlcode(), 0);
 }
 
 TEST(Decimal, ComparesNumerically) {
-    EXPECT_EQ(Decimal::Parse("1.0"), Decimal::Parse("1.00"));
-    EXPECT_LT(Decimal::Parse("-2"), Decimal::Parse("1.5"));
-    EXPECT_GT(Decimal::Parse("10"), Decimal::Parse("9.999"));
+    ASSERT_OK_AND_ASSIGN(const Decimal one, Decimal::Parse("1.0"));
+    ASSERT_OK_AND_ASSIGN(const Decimal one_00, Decimal::Parse("1.00"));
+    ASSERT_OK_AND_ASSIGN(const Decimal minus_two, Decimal::Parse("-2"));
+    EXPECT_NE(one, one_00);  // representation differs
+    ASSERT_OK_AND_ASSIGN(const std::weak_ordering same, one.Compare(one_00));
+    EXPECT_EQ(same, std::weak_ordering::equivalent);
+    ASSERT_OK_AND_ASSIGN(const std::weak_ordering less, minus_two.Compare(one));
+    EXPECT_EQ(less, std::weak_ordering::less);
 }
 
 TEST(Decimal, ConvertsToIntegerOnlyWhenExact) {
-    EXPECT_EQ(Decimal::Parse("42.000").ToInt(), 42);
-    try {
-        (void)Decimal::Parse("42.5").ToInt();
-        FAIL() << "expected an error";
-    } catch (const Error& error) {
-        EXPECT_EQ(error.status(), Status::kInexact);
-    }
+    ASSERT_OK_AND_ASSIGN(const Decimal whole, Decimal::Parse("42.000"));
+    ASSERT_OK_AND_ASSIGN(const std::int64_t value, whole.ToInt());
+    EXPECT_EQ(value, 42);
+    ASSERT_OK_AND_ASSIGN(const Decimal fraction, Decimal::Parse("42.5"));
+    EXPECT_ERROR_CODE(fraction.ToInt(), StatusCode::kInexact);
 }
 
-TEST(Decimal, CopiesAndMovesIndependently) {
-    Decimal original = Decimal::Parse("3.14");
-    Decimal copy = original;
-    copy.SetNull();
-    EXPECT_EQ(original.ToString(), "3.14");
-    Decimal moved = std::move(original);
-    EXPECT_EQ(moved.ToString(), "3.14");
-    original = copy;  // a moved-from value can be assigned again
-    EXPECT_TRUE(original.is_null());
+TEST(Decimal, RoundTripsLimbs) {
+    ASSERT_OK_AND_ASSIGN(const Decimal value, Decimal::Parse("-1234567890.5"));
+    ASSERT_OK_AND_ASSIGN(const Decimal copy,
+                         Decimal::FromLimbs(value.limbs(), value.scale(), value.negative()));
+    EXPECT_EQ(copy, value);
 }
 
-TEST(Decimal, RoundTripsParts) {
-    Decimal value = Decimal::Parse("-1234567890.5");
-    DecimalParts parts = value.Parts();
-    EXPECT_TRUE(parts.negative);
-    EXPECT_EQ(parts.scale, 1);
-    EXPECT_EQ(Decimal::FromParts(parts), value);
+TEST(Decimal, RejectsInvalidLimbs) {
+    EXPECT_ERROR_CODE(Decimal::FromLimbs({Decimal::kLimbBase}, 0, false),
+                      StatusCode::kInvalidArgument);
 }
 
 TEST(Decimal, RescalesWithoutLosingDigits) {
-    Decimal value = Decimal::Parse("1.5");
-    value.Rescale(3);
-    EXPECT_EQ(value.ToString(), "1.500");
-    EXPECT_THROW(value.Rescale(0), Error);
+    ASSERT_OK_AND_ASSIGN(const Decimal value, Decimal::Parse("1.5"));
+    ASSERT_OK_AND_ASSIGN(const Decimal wider, value.Rescaled(3));
+    ASSERT_OK_AND_ASSIGN(const std::string text, wider.ToString());
+    EXPECT_EQ(text, "1.500");
+    EXPECT_ERROR_CODE(value.Rescaled(0), StatusCode::kInexact);
 }
 
 TEST(Date, ValidatesTheCalendar) {
-    EXPECT_NO_THROW(Date(2024, 2, 29));
-    EXPECT_THROW(Date(2023, 2, 29), Error);
-    EXPECT_THROW(Date(2023, 13, 1), Error);
+    EXPECT_OK(Date::FromYmd(2024, 2, 29));
+    EXPECT_ERROR_CODE(Date::FromYmd(2023, 2, 29), StatusCode::kOutOfRange);
+    EXPECT_ERROR_CODE(Date::FromYmd(2023, 13, 1), StatusCode::kOutOfRange);
 }
 
 TEST(Date, ConvertsToChronoAndText) {
-    const Date date(2026, 12, 25);
+    ASSERT_OK_AND_ASSIGN(const Date date, Date::FromYmd(2026y / December / 25d));
     EXPECT_EQ(date.ToString(), "2026-12-25");
-    EXPECT_EQ(Date::Parse("2026-12-25"), date);
-    using namespace std::chrono;
-    EXPECT_EQ(date.ToYmd(), 2026y / December / 25d);
-    EXPECT_EQ(Date(sys_days{2026y / December / 25d}), date);
-    EXPECT_LT(Date(2026, 1, 1), date);
+    EXPECT_EQ(date.days(), sys_days{2026y / December / 25d});
+    ASSERT_OK_AND_ASSIGN(const Date parsed, Date::Parse("2026-12-25"));
+    EXPECT_EQ(parsed, date);
+    ASSERT_OK_AND_ASSIGN(const Date new_year, Date::FromYmd(2026, 1, 1));
+    EXPECT_LT(new_year, date);
+}
+
+TEST(Date, RejectsMalformedText) {
+    EXPECT_FALSE(Date::Parse("25.12.2026").ok());
 }
 
 TEST(DateTime, ParsesIsoAndKeepsTheQualifier) {
-    DateTime value = DateTime::ParseIso("2026-12-25T10:30:15.250");
-    DateTimeParts parts = value.Parts();
-    EXPECT_EQ(parts.year, 2026);
-    EXPECT_EQ(parts.month, 12);
-    EXPECT_EQ(parts.day, 25);
-    EXPECT_EQ(parts.hour, 10);
-    EXPECT_EQ(parts.minute, 30);
-    EXPECT_EQ(parts.second, 15);
-    EXPECT_EQ(parts.nanosecond, 250000000u);
-    EXPECT_EQ(parts.range.first, TemporalField::kYear);
-    EXPECT_EQ(parts.range.last, TemporalField::kFraction);
-    EXPECT_EQ(DateTime::ParseIso(value.ToIsoString()).Parts().nanosecond, parts.nanosecond);
+    ASSERT_OK_AND_ASSIGN(const DateTime value, DateTime::ParseIso("2026-12-25T10:30:15.250"));
+    const DateTimeFields& fields = value.fields();
+    EXPECT_EQ(fields.year, 2026);
+    EXPECT_EQ(fields.month, 12);
+    EXPECT_EQ(fields.day, 25);
+    EXPECT_EQ(fields.hour, 10);
+    EXPECT_EQ(fields.minute, 30);
+    EXPECT_EQ(fields.second, 15);
+    EXPECT_EQ(fields.nanosecond, 250000000u);
+    EXPECT_EQ(value.range().first, TemporalField::kYear);
+    EXPECT_EQ(value.range().last, TemporalField::kFraction);
+
+    ASSERT_OK_AND_ASSIGN(const std::string iso, value.ToIsoString());
+    ASSERT_OK_AND_ASSIGN(const DateTime again, DateTime::ParseIso(iso));
+    EXPECT_EQ(again, value);
 }
 
 TEST(DateTime, ParsesInformixText) {
-    DateTime value = DateTime::Parse(TemporalRange::YearToSecond(), "2026-12-25 10:30:15");
+    ASSERT_OK_AND_ASSIGN(const DateTime value,
+                         DateTime::Parse(TemporalRange::YearToSecond(), "2026-12-25 10:30:15"));
     // Complete calendar/time values are formatted with 'T', partial ones as qualified text.
-    EXPECT_EQ(value.ToString(), "2026-12-25T10:30:15");
-    EXPECT_EQ(
-        DateTime::Parse({TemporalField::kHour, TemporalField::kMinute, 0}, "10:30").ToString(),
-        "10:30");
-    DateTime copy = value;
-    value.SetNull();
-    EXPECT_TRUE(value.is_null());
-    EXPECT_FALSE(copy.is_null());
+    ASSERT_OK_AND_ASSIGN(const std::string text, value.ToString());
+    EXPECT_EQ(text, "2026-12-25T10:30:15");
+
+    const TemporalRange hour_to_minute{TemporalField::kHour, TemporalField::kMinute, 0};
+    ASSERT_OK_AND_ASSIGN(const DateTime time, DateTime::Parse(hour_to_minute, "10:30"));
+    ASSERT_OK_AND_ASSIGN(const std::string time_text, time.ToString());
+    EXPECT_EQ(time_text, "10:30");
+    EXPECT_FALSE(time.ToIsoString().ok());  // not a complete calendar/time value
+}
+
+TEST(DateTime, ValidatesFields) {
+    DateTimeFields fields;
+    fields.year = 2026;
+    fields.month = 2;
+    fields.day = 30;
+    EXPECT_FALSE(DateTime::FromFields(TemporalRange::YearToDay(), fields).ok());
+    fields.day = 28;
+    EXPECT_OK(DateTime::FromFields(TemporalRange::YearToDay(), fields));
 }
 
 TEST(Interval, ParsesAndFormats) {
-    Interval value = Interval::Parse(TemporalRange::DayToSecond(), "5 10:30:00");
-    IntervalParts parts = value.Parts();
-    EXPECT_EQ(parts.days, 5u);
-    EXPECT_EQ(parts.hours, 10u);
-    EXPECT_EQ(parts.minutes, 30u);
-    EXPECT_FALSE(parts.negative);
-    EXPECT_EQ(Interval::Parse(TemporalRange::DayToSecond(), value.ToString()).Parts().days, 5u);
+    ASSERT_OK_AND_ASSIGN(const Interval value,
+                         Interval::Parse(TemporalRange::DayToSecond(), "5 10:30:00"));
+    EXPECT_EQ(value.fields().days, 5u);
+    EXPECT_EQ(value.fields().hours, 10u);
+    EXPECT_EQ(value.fields().minutes, 30u);
+    EXPECT_FALSE(value.fields().negative);
+    ASSERT_OK_AND_ASSIGN(const std::string text, value.ToString());
+    ASSERT_OK_AND_ASSIGN(const Interval again, Interval::Parse(TemporalRange::DayToSecond(), text));
+    EXPECT_EQ(again, value);
 }
 
-TEST(Timestamp, RoundTripsThroughSysTime) {
-    const Timestamp ts{2026, 12, 25, 23, 59, 58, 123456};
-    EXPECT_EQ(Timestamp::FromSysTime(ts.ToSysTime()), ts);
-    EXPECT_EQ(Timestamp{}.ToSysTime().time_since_epoch().count(), 0);
+TEST(Interval, RejectsMixedYearAndDayFields) {
+    const TemporalRange year_to_day{TemporalField::kYear, TemporalField::kDay, 0};
+    EXPECT_FALSE(Interval::FromFields(year_to_day, IntervalFields{}).ok());
 }
 
 }  // namespace

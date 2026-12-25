@@ -25,11 +25,14 @@ endblock()
 
 add_library(sqlixx STATIC
     src/error.cc
+    src/handles.cc
+    src/native_values.cc
+    src/params.cc
     src/types.cc
     src/decimal.cc
     src/temporal.cc
     src/descriptor.cc
-    src/result.cc
+    src/result_set.cc
     src/statement.cc
     src/session.cc
     src/pool.cc

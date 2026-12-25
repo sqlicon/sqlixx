@@ -2,6 +2,7 @@
 
 #include <cstdlib>
 #include <memory>
+#include <system_error>
 
 #include <libsqli/sqli.h>
 
@@ -75,21 +76,37 @@ std::string ColumnTypeName(ColumnType type) {
     return "UNKNOWN(" + std::to_string(static_cast<int>(type)) + ")";
 }
 
-std::vector<SqlhostsEntry> ParseSqlhosts(const std::optional<std::filesystem::path>& path) {
-    std::string file;
+namespace {
+
+struct FreeDeleter {
+    void operator()(sqli_sqlhosts_entry* entries) const noexcept { std::free(entries); }
+};
+
+}  // namespace
+
+Result<std::vector<SqlhostsEntry>> ParseSqlhosts(const std::optional<std::filesystem::path>& path) {
+    // libsqli treats a missing file as empty, which is right for the default location only.
+    if (path) {
+        std::error_code error;
+        if (!std::filesystem::is_regular_file(*path, error)) {
+            return detail::MakeLocalError(
+                StatusCode::kIoError, "parse sqlhosts", "not a file: " + path->string());
+        }
+    }
     // libsqli opens the file with fopen, which takes the narrow native encoding.
-    if (path) file = path->string();
+    const std::string file = path ? path->string() : std::string();
     sqli_sqlhosts_entry* raw = nullptr;
     int count = 0;
-    detail::Check(sqli_parse_sqlhosts(path ? file.c_str() : nullptr, &raw, &count),
-                  nullptr,
-                  "parse sqlhosts");
+    Status parsed = detail::Check(sqli_parse_sqlhosts(path ? file.c_str() : nullptr, &raw, &count),
+                                  nullptr,
+                                  "parse sqlhosts");
+    if (!parsed.ok()) return parsed.error();
     // OWNERSHIP: libsqli returns a malloc'd array that the caller frees.
-    std::unique_ptr<sqli_sqlhosts_entry, decltype(&std::free)> entries(raw, &std::free);
+    const std::unique_ptr<sqli_sqlhosts_entry, FreeDeleter> entries(raw);
     std::vector<SqlhostsEntry> result;
-    result.reserve(static_cast<std::size_t>(count));
+    result.reserve(count > 0 ? static_cast<std::size_t>(count) : 0);
     for (int i = 0; i < count; ++i) {
-        const sqli_sqlhosts_entry& entry = raw[i];
+        const sqli_sqlhosts_entry& entry = entries.get()[i];
         result.push_back(
             {entry.server_name, entry.protocol, entry.hostname, entry.service, entry.options});
     }

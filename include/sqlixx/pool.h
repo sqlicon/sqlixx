@@ -1,62 +1,65 @@
 // Connection pool with RAII leases.
-#pragma once
+#ifndef SQLIXX_POOL_H_
+#define SQLIXX_POOL_H_
 
 #include <chrono>
 #include <cstddef>
 #include <optional>
 
+#include "sqlixx/handles.h"
+#include "sqlixx/result.h"
 #include "sqlixx/session.h"
 #include "sqlixx/types.h"
 
-struct sqli_pool;
-
 namespace sqlixx {
 
-class Pool;
-
 // A connection borrowed from a Pool. Move-only; the destructor returns it to the pool.
-// Destroy every statement, result and LOB handle of the lease first.
+// Destroy every statement, result set and LOB handle of the lease first.
 class PooledConnection : public Session {
  public:
     PooledConnection(PooledConnection&& other) noexcept;
     PooledConnection& operator=(PooledConnection&& other) noexcept;
-    ~PooledConnection();
+    ~PooledConnection() = default;
 
-    // Returns the connection early; throws if the pool rejects it (the lease is kept then).
-    void Release();
+    // Returns the connection early and reports a rejected release (the lease is kept then).
+    [[nodiscard]] Status Release();
 
  private:
     friend class Pool;
-    PooledConnection(sqli_pool* pool, sqli_conn* conn) noexcept : Session(conn), pool_(pool) {}
-    void ReleaseNoThrow() noexcept;
+    explicit PooledConnection(detail::PoolLeaseHandle lease) noexcept;
 
-    sqli_pool* pool_;  // OWNERSHIP: borrowed, the Pool must outlive the lease
+    detail::PoolLeaseHandle lease_;
 };
 
-// A fixed-size pool. Connections are opened lazily and a dead connection is reconnected on
-// acquire. Thread safe for Acquire/Release; each lease is used by one thread at a time.
-// The Pool must outlive all its leases.
+// A fixed-size connection pool. Connections are opened lazily; a dead connection is
+// reconnected on acquire. Acquire is thread safe; each lease is used by one thread at a time.
+// The Pool must outlive all of its leases.
 class Pool {
  public:
-    Pool(const ConnectParams& params, std::size_t size);
-    Pool(const Pool&) = delete;
-    Pool& operator=(const Pool&) = delete;
-    Pool(Pool&& other) noexcept;
-    Pool& operator=(Pool&& other) noexcept;
-    ~Pool();
+    // Validates `params` like Connection::Open; `size` must be at least 1.
+    [[nodiscard]] static Result<Pool> Create(const ConnectParams& params, std::size_t size);
+    Pool(Pool&&) noexcept = default;
+    Pool& operator=(Pool&&) noexcept = default;
+    ~Pool() = default;
 
     // Blocks until a connection is free.
-    PooledConnection Acquire();
-    // Empty if none is free right now.
-    std::optional<PooledConnection> TryAcquire();
-    // Empty on timeout.
-    std::optional<PooledConnection> Acquire(std::chrono::milliseconds timeout);
+    [[nodiscard]] Result<PooledConnection> Acquire();
+    // std::nullopt if no connection is free right now.
+    [[nodiscard]] Result<std::optional<PooledConnection>> TryAcquire();
+    // std::nullopt if none became free within `timeout`.
+    [[nodiscard]] Result<std::optional<PooledConnection>> Acquire(
+        std::chrono::milliseconds timeout);
 
-    // Closes all connections; throws while leases are outstanding.
-    void Destroy();
+    // Closes all connections and reports failures, e.g. kInvalidState while leases are
+    // outstanding (the pool stays usable then). The destructor does the same silently.
+    [[nodiscard]] Status Close();
 
  private:
-    sqli_pool* pool_;  // OWNERSHIP: owned
+    explicit Pool(detail::PoolHandle handle) noexcept : handle_(std::move(handle)) {}
+
+    detail::PoolHandle handle_;
 };
 
 }  // namespace sqlixx
+
+#endif  // SQLIXX_POOL_H_

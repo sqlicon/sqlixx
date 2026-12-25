@@ -1,5 +1,6 @@
 // Smart large objects (BLOB / CLOB).
-#pragma once
+#ifndef SQLIXX_SBLOB_H_
+#define SQLIXX_SBLOB_H_
 
 #include <cstddef>
 #include <cstdint>
@@ -9,9 +10,8 @@
 #include <string>
 #include <vector>
 
-struct sqli_sblob;
-struct sqli_sblob_read_cursor;
-struct sqli_conn;
+#include "sqlixx/handles.h"
+#include "sqlixx/result.h"
 
 namespace sqlixx {
 
@@ -23,7 +23,7 @@ enum class SblobType { kBlob = 0, kClob = 1 };
 enum class LoMode : int { kAppend = 1, kWriteOnly = 2, kReadOnly = 4, kReadWrite = 8 };
 
 struct SblobOptions {
-    std::optional<std::string> sbspace;  // empty: column / server default
+    std::optional<std::string> sbspace;  // empty: column or server default
     std::optional<std::int64_t> estimated_bytes;
     std::optional<std::int64_t> maximum_bytes;
     std::optional<std::int32_t> extent_kib;
@@ -31,97 +31,93 @@ struct SblobOptions {
     LoMode open_mode = LoMode::kWriteOnly;
 };
 
-// A Smart-LOB created on the server for upload, to be bound as an INSERT/UPDATE parameter.
+// A Smart-LOB created on the server for upload and bound as an INSERT/UPDATE parameter.
 // Move-only; borrows the connection.
 //
-// The destructor closes the open descriptor but never deletes server data: call Release()
-// to free an object that was not stored in a row.
-//
-//   auto lob = sqlixx::Sblob::Create(db, sqlixx::SblobType::kBlob);
-//   lob.Write(bytes);
-//   lob.Close();
-//   db.Prepare("INSERT INTO docs (body) VALUES (?)").Execute(lob);
+// The destructor closes the open descriptor but never deletes server data: call Release() to
+// free an object that was not stored in a row.
 class Sblob {
  public:
-    static Sblob Create(Session& session, SblobType type, const SblobOptions& options = {});
-    Sblob(Sblob&& other) noexcept;
-    Sblob& operator=(Sblob&& other) noexcept;
-    Sblob(const Sblob&) = delete;
-    Sblob& operator=(const Sblob&) = delete;
-    ~Sblob();
+    [[nodiscard]] static Result<Sblob> Create(Session& session,
+                                              SblobType type,
+                                              const SblobOptions& options = {});
 
-    void Write(std::span<const std::uint8_t> data);
-    // Pulls data from `source` until it returns 0 bytes; returns the bytes written.
-    std::uint64_t WriteStream(const std::function<std::size_t(std::span<std::uint8_t>)>& source);
+    [[nodiscard]] Status Write(std::span<const std::uint8_t> data);
+    // Pulls data from `source` until it supplies 0 bytes or fails. `source` fills the buffer
+    // it is given and returns the number of bytes supplied. Returns the bytes written.
+    [[nodiscard]] Result<std::uint64_t> WriteStream(
+        const std::function<Result<std::size_t>(std::span<std::uint8_t> buffer)>& source);
     // Closes the upload descriptor; the object stays bindable.
-    void Close();
+    [[nodiscard]] Status Close();
     // Frees an unreferenced server object.
-    void Release();
+    [[nodiscard]] Status Release();
 
-    bool is_open() const;
-    SblobType type() const;
+    [[nodiscard]] Result<bool> is_open() const;
+    [[nodiscard]] Result<SblobType> type() const;
 
-    sqli_sblob* native() const noexcept { return lob_; }
+    [[nodiscard]] sqli_sblob* native() const noexcept { return handle_.get(); }
 
  private:
-    Sblob(sqli_sblob* adopted, sqli_conn* conn) noexcept : lob_(adopted), conn_(conn) {}
-    void Reset() noexcept;
+    explicit Sblob(detail::SblobHandle handle) noexcept : handle_(std::move(handle)) {}
+    [[nodiscard]] sqli_conn* conn() const noexcept { return handle_.get_deleter().conn; }
 
-    sqli_sblob* lob_;  // OWNERSHIP: owned client handle
-    sqli_conn* conn_;  // OWNERSHIP: borrowed
+    detail::SblobHandle handle_;
 };
 
 // An independent read cursor over a created Smart-LOB. Move-only; closes on destruction.
 class SblobReader {
  public:
-    SblobReader(Session& session, const Sblob& source);
-    SblobReader(SblobReader&& other) noexcept;
-    SblobReader& operator=(SblobReader&& other) noexcept;
-    SblobReader(const SblobReader&) = delete;
-    SblobReader& operator=(const SblobReader&) = delete;
-    ~SblobReader();
+    [[nodiscard]] static Result<SblobReader> Open(Session& session, const Sblob& source);
 
     // Returns the bytes read; 0 at the end.
-    std::size_t Read(std::span<std::uint8_t> buffer);
+    [[nodiscard]] Result<std::size_t> Read(std::span<std::uint8_t> buffer);
     // Moves by a signed offset relative to the current position, then reads.
-    std::size_t ReadSeek(std::int64_t relative_offset, std::span<std::uint8_t> buffer);
+    [[nodiscard]] Result<std::size_t> ReadSeek(std::int64_t relative_offset,
+                                               std::span<std::uint8_t> buffer);
     // Reads everything from the current position.
-    std::vector<std::uint8_t> ReadAll();
-    void Close();
+    [[nodiscard]] Result<std::vector<std::uint8_t>> ReadAll();
+    [[nodiscard]] Status Close();
 
  private:
-    void Reset() noexcept;
+    explicit SblobReader(detail::SblobReaderHandle handle) noexcept : handle_(std::move(handle)) {}
 
-    sqli_sblob_read_cursor* reader_;  // OWNERSHIP: owned
+    detail::SblobReaderHandle handle_;
 };
 
-// A low-level Smart-LOB descriptor opened from a locator or an open query. Move-only;
-// closes on destruction.
+// A low-level Smart-LOB descriptor opened from a locator or an open query. Move-only; closes
+// on destruction.
 class LoDescriptor {
  public:
-    static LoDescriptor Open(Session& session, const std::string& locator_hex, LoMode mode);
-    static LoDescriptor OpenClob(Session& session, const std::string& locator_hex, LoMode mode);
-    static LoDescriptor OpenQuery(Session& session, const std::string& open_sql);
+    [[nodiscard]] static Result<LoDescriptor> Open(Session& session,
+                                                   const std::string& locator_hex,
+                                                   LoMode mode);
+    [[nodiscard]] static Result<LoDescriptor> OpenClob(Session& session,
+                                                       const std::string& locator_hex,
+                                                       LoMode mode);
+    [[nodiscard]] static Result<LoDescriptor> OpenQuery(Session& session,
+                                                        const std::string& open_sql);
     LoDescriptor(LoDescriptor&& other) noexcept;
     LoDescriptor& operator=(LoDescriptor&& other) noexcept;
     LoDescriptor(const LoDescriptor&) = delete;
     LoDescriptor& operator=(const LoDescriptor&) = delete;
     ~LoDescriptor();
 
-    std::size_t Read(std::span<std::uint8_t> buffer);
-    // Absolute offset.
-    std::size_t ReadAt(std::int64_t offset, std::span<std::uint8_t> buffer);
-    std::size_t Write(std::span<const std::uint8_t> data);
-    void Close();
-
-    int fd() const noexcept { return fd_; }
+    [[nodiscard]] Result<std::size_t> Read(std::span<std::uint8_t> buffer);
+    // Reads at an absolute offset.
+    [[nodiscard]] Result<std::size_t> ReadAt(std::int64_t offset, std::span<std::uint8_t> buffer);
+    [[nodiscard]] Result<std::size_t> Write(std::span<const std::uint8_t> data);
+    [[nodiscard]] Status Close();
 
  private:
+    static constexpr int kClosed = -1;
+
     LoDescriptor(sqli_conn* conn, int fd) noexcept : conn_(conn), fd_(fd) {}
-    void Reset() noexcept;
+    void CloseQuietly() noexcept;
 
     sqli_conn* conn_;  // OWNERSHIP: borrowed
-    int fd_;           // -1 when closed
+    int fd_;           // server descriptor, kClosed when closed
 };
 
 }  // namespace sqlixx
+
+#endif  // SQLIXX_SBLOB_H_

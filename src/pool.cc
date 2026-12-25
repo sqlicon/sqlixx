@@ -1,119 +1,96 @@
 #include "sqlixx/pool.h"
 
+#include <algorithm>
+#include <cstdint>
+#include <limits>
 #include <utility>
 
 #include <libsqli/sqli.h>
 
 #include "internal.h"
+#include "params.h"
 
 namespace sqlixx {
 
-namespace {
-
-const char* OrNull(const std::string& text) {
-    return text.empty() ? nullptr : text.c_str();
-}
-
-sqli_pool_t* Valid(sqli_pool_t* pool) {
-    if (pool == nullptr) throw Error(Status::kInvalidState, "pool: moved-from or destroyed");
-    return pool;
-}
-
-}  // namespace
-
 // --- PooledConnection ---------------------------------------------------------------------
 
+PooledConnection::PooledConnection(detail::PoolLeaseHandle lease) noexcept
+    : Session(lease.get()), lease_(std::move(lease)) {}
+
 PooledConnection::PooledConnection(PooledConnection&& other) noexcept
-    : Session(std::exchange(other.conn_, nullptr)), pool_(std::exchange(other.pool_, nullptr)) {}
+    : Session(other.lease_.get()), lease_(std::move(other.lease_)) {
+    other.Rebind(nullptr);
+}
 
 PooledConnection& PooledConnection::operator=(PooledConnection&& other) noexcept {
-    if (this != &other) {
-        ReleaseNoThrow();
-        conn_ = std::exchange(other.conn_, nullptr);
-        pool_ = std::exchange(other.pool_, nullptr);
-    }
+    lease_ = std::move(other.lease_);  // returns the current lease, best effort
+    Rebind(lease_.get());
+    other.Rebind(nullptr);
     return *this;
 }
 
-PooledConnection::~PooledConnection() {
-    ReleaseNoThrow();
-}
-
-void PooledConnection::Release() {
-    if (conn_ == nullptr) return;
-    detail::Check(sqli_pool_release(pool_, conn_), conn_, "pool release");
-    conn_ = nullptr;
-    pool_ = nullptr;
-}
-
-void PooledConnection::ReleaseNoThrow() noexcept {
-    if (conn_ == nullptr) return;
-    // A rejected release keeps the lease in the pool's books; the pool reports it when it is
-    // destroyed. Nothing else can be done from a destructor.
-    sqli_pool_release(pool_, conn_);
-    conn_ = nullptr;
-    pool_ = nullptr;
+Status PooledConnection::Release() {
+    if (!lease_) {
+        return detail::MakeLocalError(StatusCode::kInvalidState, "pool release", "not leased");
+    }
+    Status released = detail::Check(
+        sqli_pool_release(lease_.get_deleter().pool, lease_.get()), lease_.get(), "pool release");
+    if (!released.ok()) return released;  // the lease stays owned and can be released again
+    (void)lease_.release();               // OWNERSHIP: returned to the pool above
+    Rebind(nullptr);
+    return OkStatus();
 }
 
 // --- Pool ---------------------------------------------------------------------------------
 
-Pool::Pool(const ConnectParams& params, std::size_t size) : pool_(nullptr) {
-    sqli_connect_params raw{};
-    raw.server = OrNull(params.server);
-    raw.hostname = OrNull(params.hostname);
-    raw.service = OrNull(params.service);
-    raw.database = OrNull(params.database);
-    raw.username = OrNull(params.username);
-    raw.password = OrNull(params.password);
-    raw.client_locale = OrNull(params.client_locale);
-    raw.db_locale = OrNull(params.db_locale);
-    raw.ssl_enable = params.ssl_enable;
-    raw.ssl_verify_peer = params.ssl_verify_peer;
-    raw.ssl_ca_file = OrNull(params.ssl_ca_file);
-    detail::Check(sqli_pool_create(&pool_, &raw, size), nullptr, "pool create");
-}
-
-Pool::Pool(Pool&& other) noexcept : pool_(std::exchange(other.pool_, nullptr)) {}
-
-Pool& Pool::operator=(Pool&& other) noexcept {
-    std::swap(pool_, other.pool_);
-    return *this;
-}
-
-Pool::~Pool() {
-    if (pool_ != nullptr) sqli_pool_destroy(pool_);
-}
-
-PooledConnection Pool::Acquire() {
-    sqli_conn_t* conn = nullptr;
-    detail::Check(sqli_pool_acquire(Valid(pool_), &conn), nullptr, "pool acquire");
-    return PooledConnection(pool_, conn);
-}
-
-std::optional<PooledConnection> Pool::TryAcquire() {
-    sqli_conn_t* conn = nullptr;
-    sqli_status status = sqli_pool_try_acquire(Valid(pool_), &conn);
-    if (status == SQLI_OK && conn != nullptr) return PooledConnection(pool_, conn);
-    if (status == SQLI_OK || status == SQLI_TIMEOUT || status == SQLI_LIMIT_EXCEEDED) {
-        return std::nullopt;
+Result<Pool> Pool::Create(const ConnectParams& params, std::size_t size) {
+    Status valid = detail::ValidateConnectParams(params);
+    if (!valid.ok()) return valid.error();
+    if (size == 0) {
+        return detail::MakeLocalError(StatusCode::kInvalidArgument, "pool create", "size is 0");
     }
-    detail::Throw(status, nullptr, "pool acquire");
+    const detail::NativeConnectParams native(params);
+    sqli_pool_t* raw = nullptr;
+    Status created =
+        detail::Check(sqli_pool_create(&raw, native.get(), size), nullptr, "pool create");
+    if (!created.ok()) return created.error();
+    return Pool(detail::PoolHandle(raw));
 }
 
-std::optional<PooledConnection> Pool::Acquire(std::chrono::milliseconds timeout) {
+Result<PooledConnection> Pool::Acquire() {
     sqli_conn_t* conn = nullptr;
-    const auto ms = timeout.count() < 0 ? 0 : timeout.count();
-    sqli_status status = sqli_pool_acquire_timeout(
-        Valid(pool_), &conn, ms > UINT32_MAX ? UINT32_MAX : static_cast<uint32_t>(ms));
-    if (status == SQLI_TIMEOUT) return std::nullopt;
-    detail::Check(status, nullptr, "pool acquire");
-    return PooledConnection(pool_, conn);
+    Status status = detail::Check(sqli_pool_acquire(handle_.get(), &conn), nullptr, "pool acquire");
+    if (!status.ok()) return status.error();
+    return PooledConnection(detail::PoolLeaseHandle(conn, {handle_.get()}));
 }
 
-void Pool::Destroy() {
-    if (pool_ == nullptr) return;
-    detail::Check(sqli_pool_destroy(pool_), nullptr, "pool destroy");
-    pool_ = nullptr;
+Result<std::optional<PooledConnection>> Pool::TryAcquire() {
+    sqli_conn_t* conn = nullptr;
+    const sqli_status status = sqli_pool_try_acquire(handle_.get(), &conn);
+    if (status == SQLI_TIMEOUT) return std::optional<PooledConnection>();
+    if (status != SQLI_OK) return detail::MakeError(status, nullptr, "pool acquire");
+    return std::optional<PooledConnection>(
+        PooledConnection(detail::PoolLeaseHandle(conn, {handle_.get()})));
+}
+
+Result<std::optional<PooledConnection>> Pool::Acquire(std::chrono::milliseconds timeout) {
+    constexpr auto kMaxTimeoutMs = static_cast<std::int64_t>(std::numeric_limits<uint32_t>::max());
+    const auto ms = std::clamp<std::int64_t>(timeout.count(), 0, kMaxTimeoutMs);
+    sqli_conn_t* conn = nullptr;
+    const sqli_status status =
+        sqli_pool_acquire_timeout(handle_.get(), &conn, static_cast<uint32_t>(ms));
+    if (status == SQLI_TIMEOUT) return std::optional<PooledConnection>();
+    if (status != SQLI_OK) return detail::MakeError(status, nullptr, "pool acquire");
+    return std::optional<PooledConnection>(
+        PooledConnection(detail::PoolLeaseHandle(conn, {handle_.get()})));
+}
+
+Status Pool::Close() {
+    if (!handle_) return detail::MakeLocalError(StatusCode::kInvalidState, "pool close", "closed");
+    Status destroyed = detail::Check(sqli_pool_destroy(handle_.get()), nullptr, "pool close");
+    if (!destroyed.ok()) return destroyed;  // the pool stays alive for a later retry
+    (void)handle_.release();                // OWNERSHIP: freed by sqli_pool_destroy
+    return OkStatus();
 }
 
 }  // namespace sqlixx

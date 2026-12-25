@@ -1,5 +1,6 @@
 // Prepared, callable and buffered-insert statements.
-#pragma once
+#ifndef SQLIXX_STATEMENT_H_
+#define SQLIXX_STATEMENT_H_
 
 #include <concepts>
 #include <cstddef>
@@ -16,106 +17,102 @@
 #include "sqlixx/decimal.h"
 #include "sqlixx/descriptor.h"
 #include "sqlixx/error.h"
+#include "sqlixx/handles.h"
 #include "sqlixx/result.h"
+#include "sqlixx/result_set.h"
 #include "sqlixx/temporal.h"
-
-struct sqli_stmt;
-struct sqli_conn;
-struct sqli_batch_result;
-struct sqli_call;
-struct sqli_insert_cursor;
 
 namespace sqlixx {
 
-class Sblob;
 class CancelOperation;
+class Sblob;
 
-// Parameter binding and execution on a statement the caller does not own (the base of
-// Statement, and the binding surface of CallableStatement and InsertCursor).
+// Leading precision of an INTERVAL parameter when none is given (the Informix maximum); ranges
+// that start at FRACTION have no leading field and use 0.
+inline constexpr std::uint8_t kDefaultIntervalLeadingPrecision = 9;
+
+// Parameter binding on a statement the caller does not own. It is the binding surface of
+// Statement, CallableStatement and InsertCursor.
 //
-// Parameter indices are zero-based. Bindings copy their input, so the bound value may be
-// destroyed right after the call. A failed bind keeps the previous binding.
-class StatementRef {
+// Parameter indices are zero-based. Bindings copy their input. A failed bind keeps the
+// previous binding.
+class Binder {
  public:
-    StatementRef(sqli_stmt* stmt, sqli_conn* conn) noexcept : stmt_(stmt), conn_(conn) {}
+    // `stmt` and `conn` must not be null.
+    Binder(sqli_stmt* stmt, sqli_conn* conn) noexcept : stmt_(stmt), conn_(conn) {}
 
-    // --- Binding ------------------------------------------------------------------------
-    StatementRef& BindNull(std::size_t index);
-    // Typed NULL for parameters whose type the server cannot infer.
-    template <class T>
-    StatementRef& BindNull(std::size_t index);
-
-    StatementRef& Bind(std::size_t index, std::nullptr_t) { return BindNull(index); }
-    StatementRef& Bind(std::size_t index, std::nullopt_t) { return BindNull(index); }
-    // bool binds BOOLEAN; other integers bind INT or INT8 depending on their range.
+    [[nodiscard]] Status BindNull(std::size_t index);
+    // bool binds BOOLEAN; other integers bind INT or INT8 depending on their width. An
+    // unsigned 64-bit value above INT8's range is kOutOfRange.
     template <std::integral T>
-    StatementRef& Bind(std::size_t index, T value);
+    [[nodiscard]] Status Bind(std::size_t index, T value);
     template <std::floating_point T>
-    StatementRef& Bind(std::size_t index, T value) {
+    [[nodiscard]] Status Bind(std::size_t index, T value) {
         return BindDouble(index, static_cast<double>(value));
     }
-    // Text in the connection's client locale. Embedded NUL characters are rejected.
-    StatementRef& Bind(std::size_t index, std::string_view value);
-    StatementRef& Bind(std::size_t index, const char* value) {
+    // Text in the connection's client locale; embedded NUL characters are kInvalidArgument.
+    [[nodiscard]] Status Bind(std::size_t index, std::string_view value);
+    [[nodiscard]] Status Bind(std::size_t index, const char* value) {
         return Bind(index, std::string_view(value));
     }
-    StatementRef& Bind(std::size_t index, std::span<const std::uint8_t> value);
-    StatementRef& Bind(std::size_t index, const Bytes& value) {
+    [[nodiscard]] Status Bind(std::size_t index, const std::string& value) {
+        return Bind(index, std::string_view(value));
+    }
+    [[nodiscard]] Status Bind(std::size_t index, std::span<const std::uint8_t> value);
+    [[nodiscard]] Status Bind(std::size_t index, const Bytes& value) {
         return Bind(index, std::span<const std::uint8_t>(value));
     }
-    StatementRef& Bind(std::size_t index,
-                       const Decimal& value,
-                       const DecimalTarget& target = DecimalTarget::Floating());
-    StatementRef& Bind(std::size_t index, const Date& value);
-    // The target qualifier defaults to the value's own range; a NULL value has none, so it
-    // needs an explicit target. An interval's leading precision
-    // defaults to 9 digits (0 for FRACTION TO FRACTION).
-    StatementRef& Bind(std::size_t index,
-                       const DateTime& value,
-                       const std::optional<TemporalRange>& target = std::nullopt);
-    StatementRef& Bind(std::size_t index,
-                       const Interval& value,
-                       const std::optional<TemporalRange>& target = std::nullopt,
-                       std::optional<std::uint8_t> leading_precision = std::nullopt);
-    StatementRef& Bind(std::size_t index, const Timestamp& value);
-    StatementRef& Bind(std::size_t index, const Sblob& value);
+    [[nodiscard]] Status Bind(std::size_t index,
+                              const Decimal& value,
+                              const DecimalTarget& target = DecimalTarget::Floating());
+    [[nodiscard]] Status Bind(std::size_t index, const Date& value);
+    // The target qualifier defaults to the value's own range.
+    [[nodiscard]] Status Bind(std::size_t index,
+                              const DateTime& value,
+                              const std::optional<TemporalRange>& target = std::nullopt);
+    [[nodiscard]] Status Bind(std::size_t index,
+                              const Interval& value,
+                              const std::optional<TemporalRange>& target = std::nullopt,
+                              std::optional<std::uint8_t> leading_precision = std::nullopt);
+    [[nodiscard]] Status Bind(std::size_t index, Timestamp value);
+    [[nodiscard]] Status Bind(std::size_t index, const Sblob& value);
+    // std::nullopt binds SQL NULL (typed for integers and floating point).
     template <class T>
-    StatementRef& Bind(std::size_t index, const std::optional<T>& value) {
-        return value ? Bind(index, *value) : BindNull<T>(index);
-    }
+    [[nodiscard]] Status Bind(std::size_t index, const std::optional<T>& value);
+    [[nodiscard]] Status Bind(std::size_t index, std::nullopt_t) { return BindNull(index); }
 
-    // Binds the arguments to parameters 0, 1, 2, ...
+    // Binds the arguments to parameters 0, 1, 2, ...; stops at the first failure.
     template <class... Args>
-    StatementRef& BindAll(Args&&... args) {
-        std::size_t index = 0;
-        (Bind(index++, std::forward<Args>(args)), ...);
-        return *this;
-    }
+    [[nodiscard]] Status BindAll(const Args&... args);
 
     // Text conveniences converted by the server.
-    StatementRef& BindDecimalText(std::size_t index, std::string_view value);
-    StatementRef& BindDateTimeText(std::size_t index, std::string_view value);
-    StatementRef& BindIntervalText(std::size_t index, std::string_view value);
+    [[nodiscard]] Status BindDecimalText(std::size_t index, std::string_view value);
+    [[nodiscard]] Status BindDateTimeText(std::size_t index, std::string_view value);
+    [[nodiscard]] Status BindIntervalText(std::size_t index, std::string_view value);
 
-    sqli_stmt* native() const noexcept { return stmt_; }
-    sqli_conn* connection() const noexcept { return conn_; }
+    [[nodiscard]] sqli_stmt* native() const noexcept { return stmt_; }
 
- protected:
-    StatementRef& BindInt(std::size_t index, std::int32_t value);
-    StatementRef& BindInt64(std::size_t index, std::int64_t value);
-    StatementRef& BindBool(std::size_t index, bool value);
-    StatementRef& BindDouble(std::size_t index, double value);
-    StatementRef& BindNullInt(std::size_t index);
-    StatementRef& BindNullInt64(std::size_t index);
-    StatementRef& BindNullDouble(std::size_t index);
+ private:
+    [[nodiscard]] Status BindInt(std::size_t index, std::int32_t value);
+    [[nodiscard]] Status BindInt64(std::size_t index, std::int64_t value);
+    [[nodiscard]] Status BindBool(std::size_t index, bool value);
+    [[nodiscard]] Status BindDouble(std::size_t index, double value);
+    [[nodiscard]] Status BindNullInt(std::size_t index);
+    [[nodiscard]] Status BindNullInt64(std::size_t index);
+    [[nodiscard]] Status BindNullDouble(std::size_t index);
+    [[nodiscard]] Status UnsignedOutOfRange(std::size_t index) const;
+    template <class T>
+    [[nodiscard]] Status BindTypedNull(std::size_t index);
+    template <class First, class... Rest>
+    [[nodiscard]] Status BindFrom(std::size_t index, const First& first, const Rest&... rest);
 
-    sqli_stmt* stmt_;  // OWNERSHIP: borrowed here, owned by Statement / CallableStatement
-    sqli_conn* conn_;  // OWNERSHIP: borrowed
+    sqli_stmt* stmt_;  // OWNERSHIP: borrowed
+    sqli_conn* conn_;  // OWNERSHIP: borrowed, used for diagnostics
 };
 
 struct BatchItem {
-    Status status = Status::kOk;
-    std::int64_t rows_affected = 0;  // valid when status == kOk
+    StatusCode status = StatusCode::kOk;
+    std::int64_t rows_affected = 0;  // valid when status is kOk
     int sqlcode = 0;
     int isamcode = 0;
     std::uint16_t opcode = 0;
@@ -125,120 +122,98 @@ struct BatchItem {
 // Per-statement outcome of a statement or SQL batch. Move-only.
 class BatchResult {
  public:
-    explicit BatchResult(sqli_batch_result* adopted) noexcept : batch_(adopted) {}
-    BatchResult(BatchResult&& other) noexcept;
-    BatchResult& operator=(BatchResult&& other) noexcept;
-    BatchResult(const BatchResult&) = delete;
-    BatchResult& operator=(const BatchResult&) = delete;
-    ~BatchResult();
+    // Takes over `handle`, which must not be null.
+    explicit BatchResult(detail::BatchResultHandle handle) noexcept : handle_(std::move(handle)) {}
 
-    std::size_t size() const;
-    std::size_t success_count() const;
-    std::size_t error_count() const;
-    BatchItem item(std::size_t index) const;
-    std::vector<BatchItem> items() const;
+    [[nodiscard]] std::size_t size() const;
+    [[nodiscard]] std::size_t success_count() const;
+    [[nodiscard]] std::size_t error_count() const;
+    [[nodiscard]] Result<BatchItem> item(std::size_t index) const;
+    [[nodiscard]] Result<std::vector<BatchItem>> items() const;
 
  private:
-    sqli_batch_result* batch_;  // OWNERSHIP: owned
+    detail::BatchResultHandle handle_;
 };
 
-// An owned prepared statement. Move-only; must not outlive its connection.
+// An owned prepared statement. Move-only; it must not outlive its connection.
 //
-//   auto stmt = db.Prepare("SELECT name FROM customer WHERE id = ?");
-//   stmt.Execute(42);
-//   for (const auto& row : stmt.result()) ...
-class Statement : public StatementRef {
+//   Result<Statement> select = db.Prepare(kSelectCustomerSql);
+//   if (!select.ok()) return select.error();
+//   if (Status s = select->Execute(customer_id); !s.ok()) return s;
+class Statement {
  public:
-    Statement(sqli_stmt* adopted, sqli_conn* conn, int param_count) noexcept
-        : StatementRef(adopted, conn), param_count_(param_count) {}
-    Statement(Statement&& other) noexcept;
-    Statement& operator=(Statement&& other) noexcept;
-    Statement(const Statement&) = delete;
-    Statement& operator=(const Statement&) = delete;
-    ~Statement();
+    // Takes over `handle`, which must not be null.
+    Statement(detail::StatementHandle handle, sqli_conn* conn, int param_count) noexcept
+        : handle_(std::move(handle)), conn_(conn), param_count_(param_count) {}
+    Statement(Statement&&) noexcept = default;
+    Statement& operator=(Statement&&) noexcept = default;
 
     // Number of '?' markers, counted locally from the SQL text.
-    int param_count() const noexcept { return param_count_; }
+    [[nodiscard]] int param_count() const noexcept { return param_count_; }
+    [[nodiscard]] Binder binder() const noexcept { return Binder(handle_.get(), conn_); }
 
     // Executes with the current bindings.
-    Statement& Execute();
+    [[nodiscard]] Status Execute();
     // Binds the arguments to parameters 0..n-1, then executes.
     template <class... Args>
         requires(sizeof...(Args) > 0)
-    Statement& Execute(Args&&... args) {
-        BindAll(std::forward<Args>(args)...);
-        return Execute();
-    }
-    // Retries transient failures following the library's retry recommendation.
-    Statement& ExecuteWithRetry(std::uint32_t max_retries);
-    // Prepared DML that another thread may cancel through `operation`. Unlike the other calls
-    // this does not throw for execution failures: it returns the status, and
-    // operation.Snapshot() tells whether the DML ran, was interrupted or is unknown.
-    Status ExecuteCancelable(CancelOperation& operation);
+    [[nodiscard]] Status Execute(const Args&... args);
+    // Retries transient failures following libsqli's retry recommendation.
+    [[nodiscard]] Status ExecuteWithRetry(std::uint32_t max_retries);
     // Executes DML and returns the number of affected rows.
     template <class... Args>
-    std::int64_t Update(Args&&... args) {
-        if constexpr (sizeof...(Args) > 0) BindAll(std::forward<Args>(args)...);
-        Execute();
-        return rows_affected();
-    }
+    [[nodiscard]] Result<std::int64_t> Update(const Args&... args);
+    // Prepared DML that another thread may cancel through `operation`. On failure,
+    // operation.Snapshot() tells whether the DML ran, was interrupted or is unknown.
+    [[nodiscard]] Status ExecuteCancelable(CancelOperation& operation);
 
-    // Result of the last execution; throws Error(kInvalidState) if there is none.
-    ResultRef result() const;
-    // Advances the result of the last execution; false at the end.
-    bool Next();
-    std::int64_t rows_affected() const;
-    // Rows of generated columns for statements prepared with Session::PrepareGeneratedKeys.
-    std::optional<ResultRef> generated_keys() const;
+    // Rows of the last execution; kInvalidState before the first one.
+    [[nodiscard]] Result<ResultSetRef> rows() const;
+    [[nodiscard]] std::int64_t rows_affected() const;
+    // Generated columns for statements prepared with Session::PrepareGeneratedKeys.
+    [[nodiscard]] std::optional<ResultSetRef> generated_keys() const;
 
     // --- Batches --------------------------------------------------------------------------
     // Snapshots the current bindings as one batch row.
-    Statement& AddBatch();
+    [[nodiscard]] Status AddBatch();
     void ClearBatch() noexcept;
-    std::size_t batch_size() const noexcept;
-    BatchResult ExecuteBatch();
+    [[nodiscard]] std::size_t batch_size() const noexcept;
+    [[nodiscard]] Result<BatchResult> ExecuteBatch();
 
     // --- Metadata -------------------------------------------------------------------------
-    Descriptor descriptor() const;  // result columns
+    [[nodiscard]] Result<Descriptor> DescribeColumns() const;
     // Asks the server for the parameter types (requires no open cursor).
-    Descriptor DescribeParameters();
-
-    // Closes the server statement early; the destructor does it otherwise.
-    void Close() noexcept;
+    [[nodiscard]] Result<Descriptor> DescribeParameters();
 
  private:
+    detail::StatementHandle handle_;
+    sqli_conn* conn_;  // OWNERSHIP: borrowed
     int param_count_;
 };
 
 enum class ParamMode { kIn = 0, kOut = 1, kInOut = 2 };
 
-// A stored procedure / function call: "EXECUTE PROCEDURE p(?, ?)". Move-only.
+// A stored procedure or function call, e.g. "EXECUTE PROCEDURE p(?, ?)". Move-only.
 class CallableStatement {
  public:
-    CallableStatement(sqli_call* adopted, sqli_conn* conn, int param_count) noexcept;
-    CallableStatement(CallableStatement&& other) noexcept;
-    CallableStatement& operator=(CallableStatement&& other) noexcept;
-    CallableStatement(const CallableStatement&) = delete;
-    CallableStatement& operator=(const CallableStatement&) = delete;
-    ~CallableStatement();
+    // Takes over `handle`, which must not be null.
+    CallableStatement(detail::CallHandle handle, sqli_conn* conn, int param_count) noexcept
+        : handle_(std::move(handle)), conn_(conn), param_count_(param_count) {}
+    CallableStatement(CallableStatement&&) noexcept = default;
+    CallableStatement& operator=(CallableStatement&&) noexcept = default;
 
-    int param_count() const noexcept { return param_count_; }
-    StatementRef& parameters() noexcept { return params_; }
-    template <class... Args>
-    CallableStatement& Bind(std::size_t index, Args&&... args) {
-        params_.Bind(index, std::forward<Args>(args)...);
-        return *this;
-    }
-    CallableStatement& SetMode(std::size_t index, ParamMode mode);
-    CallableStatement& Execute();
+    [[nodiscard]] int param_count() const noexcept { return param_count_; }
+    [[nodiscard]] Binder binder() const noexcept;
+    [[nodiscard]] Status SetMode(std::size_t index, ParamMode mode);
+    [[nodiscard]] Status Execute();
 
-    std::optional<std::int64_t> GetInt64(std::size_t index) const;
-    std::optional<double> GetDouble(std::size_t index) const;
-    std::optional<std::string> GetString(std::size_t index) const;
+    [[nodiscard]] Result<std::optional<std::int64_t>> GetInt64(std::size_t index) const;
+    [[nodiscard]] Result<std::optional<double>> GetDouble(std::size_t index) const;
+    [[nodiscard]] Result<std::optional<std::string>> GetString(std::size_t index) const;
 
  private:
-    sqli_call* call_;  // OWNERSHIP: owned
-    StatementRef params_;
+    detail::CallHandle handle_;
+    sqli_conn* conn_;  // OWNERSHIP: borrowed
     int param_count_;
 };
 
@@ -251,33 +226,27 @@ struct InsertFlushResult {
 // Unflushed rows are discarded on destruction.
 class InsertCursor {
  public:
-    InsertCursor(sqli_insert_cursor* adopted, sqli_conn* conn) noexcept;
-    InsertCursor(InsertCursor&& other) noexcept;
-    InsertCursor& operator=(InsertCursor&& other) noexcept;
-    InsertCursor(const InsertCursor&) = delete;
-    InsertCursor& operator=(const InsertCursor&) = delete;
-    ~InsertCursor();
+    // Takes over `handle`, which must not be null.
+    InsertCursor(detail::InsertCursorHandle handle, sqli_conn* conn) noexcept
+        : handle_(std::move(handle)), conn_(conn) {}
+    InsertCursor(InsertCursor&&) noexcept = default;
+    InsertCursor& operator=(InsertCursor&&) noexcept = default;
 
-    StatementRef& parameters() noexcept { return params_; }
-    template <class... Args>
-    InsertCursor& BindAll(Args&&... args) {
-        params_.BindAll(std::forward<Args>(args)...);
-        return *this;
-    }
-    // Buffers the current bindings as one row. Returns false when the buffer is full: Flush()
-    // and put the row again.
-    bool Put();
-    InsertFlushResult Flush();
+    [[nodiscard]] Binder binder() const noexcept;
+    // Buffers the current bindings as one row. false means the buffer is full: Flush() and
+    // put the row again.
+    [[nodiscard]] Result<bool> Put();
+    [[nodiscard]] Result<InsertFlushResult> Flush();
 
  private:
-    sqli_insert_cursor* cursor_;  // OWNERSHIP: owned
-    StatementRef params_;
+    detail::InsertCursorHandle handle_;
+    sqli_conn* conn_;  // OWNERSHIP: borrowed
 };
 
 // --- Template definitions -----------------------------------------------------------------
 
 template <std::integral T>
-StatementRef& StatementRef::Bind(std::size_t index, T value) {
+Status Binder::Bind(std::size_t index, T value) {
     if constexpr (std::same_as<T, bool>) {
         return BindBool(index, value);
     } else if constexpr (std::is_signed_v<T> && sizeof(T) <= sizeof(std::int32_t)) {
@@ -287,21 +256,19 @@ StatementRef& StatementRef::Bind(std::size_t index, T value) {
     } else if constexpr (std::is_signed_v<T>) {
         return BindInt64(index, static_cast<std::int64_t>(value));
     } else {
-        if (value > static_cast<T>(std::numeric_limits<std::int64_t>::max())) {
-            throw Error(Status::kOutOfRange, "unsigned parameter exceeds INT8");
-        }
+        constexpr auto kInt64Max =
+            static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max());
+        if (static_cast<std::uint64_t>(value) > kInt64Max) return UnsignedOutOfRange(index);
         return BindInt64(index, static_cast<std::int64_t>(value));
     }
 }
 
 template <class T>
-StatementRef& StatementRef::BindNull(std::size_t index) {
-    if constexpr (std::same_as<T, bool> || !std::integral<T>) {
-        if constexpr (std::floating_point<T>) {
-            return BindNullDouble(index);
-        } else {
-            return BindNull(index);
-        }
+Status Binder::BindTypedNull(std::size_t index) {
+    if constexpr (std::floating_point<T>) {
+        return BindNullDouble(index);
+    } else if constexpr (!std::integral<T> || std::same_as<T, bool>) {
+        return BindNull(index);
     } else if constexpr (sizeof(T) < sizeof(std::int32_t) ||
                          (std::is_signed_v<T> && sizeof(T) == sizeof(std::int32_t))) {
         return BindNullInt(index);
@@ -310,4 +277,49 @@ StatementRef& StatementRef::BindNull(std::size_t index) {
     }
 }
 
+template <class T>
+Status Binder::Bind(std::size_t index, const std::optional<T>& value) {
+    if (!value.has_value()) return BindTypedNull<T>(index);
+    return Bind(index, *value);
+}
+
+template <class First, class... Rest>
+Status Binder::BindFrom(std::size_t index, const First& first, const Rest&... rest) {
+    Status status = Bind(index, first);
+    if (!status.ok()) return status;
+    if constexpr (sizeof...(Rest) > 0) {
+        return BindFrom(index + 1, rest...);
+    } else {
+        return OkStatus();
+    }
+}
+
+template <class... Args>
+Status Binder::BindAll(const Args&... args) {
+    if constexpr (sizeof...(Args) == 0) {
+        return OkStatus();
+    } else {
+        return BindFrom(0, args...);
+    }
+}
+
+template <class... Args>
+    requires(sizeof...(Args) > 0)
+Status Statement::Execute(const Args&... args) {
+    Status bound = binder().BindAll(args...);
+    if (!bound.ok()) return bound;
+    return Execute();
+}
+
+template <class... Args>
+Result<std::int64_t> Statement::Update(const Args&... args) {
+    Status bound = binder().BindAll(args...);
+    if (!bound.ok()) return bound.error();
+    Status executed = Execute();
+    if (!executed.ok()) return executed.error();
+    return rows_affected();
+}
+
 }  // namespace sqlixx
+
+#endif  // SQLIXX_STATEMENT_H_

@@ -1,11 +1,15 @@
 // Plain value types shared by the sqlixx API.
-#pragma once
+#ifndef SQLIXX_TYPES_H_
+#define SQLIXX_TYPES_H_
 
+#include <chrono>
 #include <cstdint>
 #include <filesystem>
 #include <optional>
 #include <string>
 #include <vector>
+
+#include "sqlixx/result.h"
 
 namespace sqlixx {
 
@@ -44,7 +48,7 @@ enum class ColumnType : int {
 };
 
 // Name of a column type ("VARCHAR"), "UNKNOWN(<n>)" otherwise.
-std::string ColumnTypeName(ColumnType type);
+[[nodiscard]] std::string ColumnTypeName(ColumnType type);
 
 enum class CursorType { kForwardOnly = 1003, kScrollInsensitive = 1004 };
 enum class Holdability { kHoldOverCommit = 1, kCloseAtCommit = 2 };
@@ -61,6 +65,7 @@ struct QueryOptions {
     Holdability holdability = Holdability::kCloseAtCommit;
 };
 
+// Connection settings. Open() requires hostname, service (a TCP port), database and username.
 struct ConnectParams {
     std::string server;    // INFORMIXSERVER, e.g. "ol_informix"
     std::string hostname;  // host name or IP
@@ -84,12 +89,17 @@ struct SqlhostsEntry {
     std::string options;
 };
 
-// Parses an sqlhosts file; without a path $INFORMIXDIR/etc/sqlhosts or /etc/sqlhosts.
-std::vector<SqlhostsEntry> ParseSqlhosts(const std::optional<std::filesystem::path>& path = {});
+// Parses an sqlhosts file. A given path must name a file (kIoError otherwise). Without a path
+// $INFORMIXDIR/etc/sqlhosts or /etc/sqlhosts is read, and a missing default file yields no
+// entries.
+[[nodiscard]] Result<std::vector<SqlhostsEntry>> ParseSqlhosts(
+    const std::optional<std::filesystem::path>& path = std::nullopt);
 
 struct RetryAdvice {
     bool should_retry = false;
-    std::uint32_t delay_ms = 0;
+    std::chrono::milliseconds delay{0};
 };
 
 }  // namespace sqlixx
+
+#endif  // SQLIXX_TYPES_H_
